@@ -2,3 +2,8 @@ Oz Desktop
 Copyright 2026 Oz is Home, Inc.
 
 Licensed under the MIT License. See LICENSE.
+
+crates/desktop/src/text_input.rs is adapted from GPUI's input example
+(https://github.com/zed-industries/gpui), Copyright Zed Industries, Inc.,
+licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0).
