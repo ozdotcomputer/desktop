@@ -228,7 +228,7 @@ mod platform {
             return None;
         }
         let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
-        MenuEvent::set_event_handler(Some(Box::new(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
             let picked = if event.id == open_id {
                 TrayEvent::Open
             } else if event.id == quit_id {
