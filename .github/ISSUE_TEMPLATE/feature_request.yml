@@ -1,0 +1,14 @@
+name: Feature request
+description: Propose something the app should do. Changes to the /v1 wire start as an issue in sdk-effect.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Questions go to the Discord linked on the new-issue page.
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: What you are trying to do and what is missing.
+    validations:
+      required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions
+    url: https://discord.gg/BMjMadg2V2
+    about: Ask questions in the Discord for preview builders.
+  - name: Security report
+    url: https://github.com/ozdotcomputer/desktop/security/advisories/new
+    about: Report vulnerabilities privately, not in an issue.

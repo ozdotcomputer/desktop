@@ -1,0 +1,7 @@
+[
+  { "name": "bug", "color": "d73a4a", "description": "Does not match documented behavior" },
+  { "name": "enhancement", "color": "a2eeef", "description": "New feature or contract change" },
+  { "name": "question", "color": "d876e3", "description": "Better asked in the Discord" },
+  { "name": "good first issue", "color": "7057ff", "description": "Small and well scoped" },
+  { "name": "needs-spec", "color": "fbca04", "description": "Contract shape not agreed yet" }
+]

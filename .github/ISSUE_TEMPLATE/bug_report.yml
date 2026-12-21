@@ -1,0 +1,26 @@
+name: Bug report
+description: Something in the app does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Questions go to the Discord linked on the new-issue page. Never paste device tokens or transcript text.
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Steps to reproduce, what you expected, and what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and version (macOS or Linux distribution), desktop environment on Linux, and architecture.
