@@ -10,8 +10,9 @@ Oz only through public surfaces. Sign-in happens in your browser. The app gets
 a device token, then uses the `/v1` device wire through
 [sdk-rust](https://github.com/ozdotcomputer/sdk-rust).
 
-This version signs in, pairs the computer, sends heartbeats and sits in the
-tray. Recording, capture, sessions and meeting notes come in later versions.
+This version signs in, pairs the computer, sends heartbeats, sits in the tray
+and records: the microphone and the computer's own audio, as two streams, to
+disk. Sending the audio to Oz and meeting notes come in later versions.
 
 ## What we collect
 
@@ -28,8 +29,11 @@ tray. Recording, capture, sessions and meeting notes come in later versions.
 - On your machine: the device token is in the OS keychain. The runtime
   address, runtime id, device id and computer name are in `config.json` in the
   platform config dir. Recorded audio, once recording exists, stays on disk
-  until the runtime confirms it has it, then for 48 hours. This version
-  records nothing.
+  until the runtime confirms it has it, then for 48 hours. Audio the runtime
+  has not confirmed is never removed. It is in the `sessions` folder of the
+  platform data dir (`~/.local/share/oz-desktop` on Linux,
+  `~/Library/Application Support/computer.oz.oz-desktop` on macOS), one Ogg
+  Opus file per stream and minute.
 
 Full text: <https://oz.computer/what-we-collect>.
 
@@ -103,8 +107,40 @@ OZ_DESKTOP_SERVER_URL=http://127.0.0.1:<port> \
 ```
 
 The mock approves sign-in at once. `OZ_DESKTOP_CONFIG_DIR` keeps a dev run
-away from your real settings file. The device token still goes to the system
+away from your real settings file, and `OZ_DESKTOP_DATA_DIR` away from your
+real recordings. The device token still goes to the system
 keychain; "Unpair this computer" in Settings removes it.
+
+To try capture alone, without the app or a server:
+
+```sh
+OZ_DESKTOP_DATA_DIR=/tmp/oz-desktop-dev cargo run -p desktop-core --example record -- 30
+```
+
+## Recording
+
+- Two streams, each its own mono file: `mic` (the default input) and `system`
+  (Linux: the default sink's monitor through PipeWire; macOS:
+  ScreenCaptureKit). Both are resampled to 16 kHz and encoded as Ogg Opus at
+  32 kbit/s VBR while they record. Both share one session id and start time.
+- Every start shows a reminder to tell everyone on the call. There is no way
+  to turn it off.
+- A missing permission (macOS: Microphone, Screen and System Audio
+  Recording) blocks the start, with a button to the system setting. On Linux
+  the app needs a running PipeWire.
+- Low disk: below 0.5 GB free, recording pauses and says why; it goes on
+  above 1 GB. Nothing unsent is removed to make room.
+- Sleep: on wake within 10 minutes the same session goes on. After a longer
+  sleep it ends.
+- Quit or crash while recording: on the next start the open session ends,
+  with what reached the disk (all but the last half second at most).
+
+### Linux build packages
+
+Capture adds PipeWire headers, clang (for its bindings) and cmake (for the
+bundled libopus): `libpipewire-0.3-dev clang libclang-dev cmake` on Debian and
+Ubuntu, `pipewire-devel clang-devel cmake` on Fedora, `pipewire clang cmake` on
+Arch.
 
 ### Checks
 
@@ -116,8 +152,9 @@ cargo test
 
 ## Layout
 
-- `crates/desktop-core`: sign-in, pairing, the keychain, the settings file and
-  the heartbeat. No UI, so its tests run without a display.
+- `crates/desktop-core`: sign-in, pairing, the keychain, the settings file,
+  the heartbeat, capture, encoding and the on-disk spool. No UI, so its tests
+  run without a display or audio devices.
 - `crates/desktop`: the GPUI app (the `oz-desktop` binary) and the tray.
 
 ## How sign-in and pairing work

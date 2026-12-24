@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::app::{Link, OzApp, Page, Phase};
+use crate::recording::RecordError;
 use crate::text_input::TextInput;
 use crate::theme;
 
@@ -78,6 +79,64 @@ fn error_line(error: Option<&String>) -> Option<Div> {
     })
 }
 
+/// A labelled level bar, 0..=1.
+fn meter(label: &str, level: f32) -> Div {
+    let width = 260.0;
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .text_size(px(14.))
+        .child(
+            div()
+                .w(px(100.))
+                .text_color(rgb(theme::MUTED))
+                .child(SharedString::from(label.to_owned())),
+        )
+        .child(
+            div()
+                .w(px(width))
+                .h(px(10.))
+                .rounded(px(5.))
+                .bg(rgb(theme::SIDEBAR))
+                .child(
+                    div()
+                        .h_full()
+                        .rounded(px(5.))
+                        .w(px(width * level.clamp(0.0, 1.0)))
+                        .bg(rgb(theme::ACCENT)),
+                ),
+        )
+}
+
+/// Why recording did not start, with a way to the system setting.
+fn record_error(e: RecordError, cx: &mut Context<MainView>) -> Div {
+    let mut row = div().flex().gap(px(10.));
+    if let Some(url) = e.settings {
+        row = row.child(
+            button("open-settings", "Open System Settings", false).on_click(move |_, _, _| {
+                if let Err(err) = open::that_detached(url) {
+                    log::warn!("system settings did not open: {err}");
+                }
+            }),
+        );
+    }
+    row = row.child(button("dismiss-record-error", "Dismiss", false).on_click(
+        cx.listener(|this, _, _, cx| this.app.update(cx, |app, cx| app.dismiss_record_error(cx))),
+    ));
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_size(px(14.))
+                .text_color(rgb(theme::DANGER))
+                .child(SharedString::from(e.message)),
+        )
+        .child(row)
+}
+
 /// A centered column for one first-run step.
 fn step() -> Div {
     div().flex().flex_col().gap(px(14.)).w(px(440.)).p(px(28.))
@@ -113,12 +172,10 @@ impl MainView {
             .child(heading("Welcome to Oz Desktop"))
             .child(para(
                 "Oz Desktop pairs this computer with your Oz, like a mic in the room. \
-                 Later versions record calls while you turn recording on, and send the audio \
+                 It records calls only while you turn recording on, and sends the audio \
                  only to the Oz you pair with.",
             ))
-            .child(para(
-                "You sign in with your browser. Nothing is recorded in this version.",
-            ))
+            .child(para("You sign in with your browser."))
             .child(
                 div()
                     .flex()
@@ -211,6 +268,27 @@ impl MainView {
             Link::Offline(_) => "Offline".to_owned(),
         };
         let page = app.page;
+        let rows = app.sessions.clone();
+        let list = if rows.is_empty() {
+            div().child("No sessions yet.").into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .children(rows.into_iter().map(|r| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_color(rgb(theme::TEXT))
+                                .child(SharedString::from(r.title)),
+                        )
+                        .child(SharedString::from(format!("{} · {}", r.length, r.status)))
+                }))
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_col()
@@ -237,7 +315,7 @@ impl MainView {
                     .px(px(16.))
                     .text_size(px(13.))
                     .text_color(rgb(theme::MUTED))
-                    .child("No sessions yet."),
+                    .child(list),
             )
             .child(
                 div()
@@ -282,12 +360,98 @@ impl MainView {
             Link::Offline(reason) => Some(format!("Oz is not reachable right now: {reason}")),
             _ => None,
         };
+        let error = app.record_error.clone();
+        let Some(rec) = app.recording.as_ref() else {
+            return step()
+                .child(heading("Record a call"))
+                .child(para(
+                    "Turn recording on when a call starts. Oz Desktop records your microphone \
+                     and the call audio as two streams, keeps them on this computer and sends \
+                     them to your Oz.",
+                ))
+                .children(error.map(|e| record_error(e, cx)))
+                .children(error_line(offline.as_ref()))
+                .child(
+                    div()
+                        .flex()
+                        .child(
+                            button("record", "Start recording", true).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.app.update(cx, |app, cx| app.toggle_recording(cx))
+                                },
+                            )),
+                        ),
+                )
+                .into_any_element();
+        };
+        let st = &rec.status;
+        let paused = st.paused.map(|_| {
+            "Recording is paused: less than 0.5 GB is free on disk. It goes on by itself once \
+             1 GB is free. Nothing recorded so far is removed."
+                .to_owned()
+        });
         step()
-            .child(heading("No sessions yet"))
-            .child(para(
-                "This computer is paired. Recording, sessions and meeting notes arrive in a later version.",
-            ))
+            .w(px(520.))
+            .child(heading("Recording"))
+            .child(
+                div()
+                    .text_size(px(32.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(SharedString::from(desktop_core::time::clock(st.elapsed_ms))),
+            )
+            .child(meter("Microphone", st.levels[0]))
+            .child(meter("Call audio", st.levels[1]))
+            .children(error_line(paused.as_ref()))
+            .children(st.problems.iter().map(|p| para(p)))
             .children(error_line(offline.as_ref()))
+            .child(
+                div()
+                    .flex()
+                    .child(button("stop", "Stop recording", true).on_click(cx.listener(
+                        |this, _, _, cx| this.app.update(cx, |app, cx| app.toggle_recording(cx)),
+                    ))),
+            )
+            .into_any_element()
+    }
+
+    /// The consent reminder, shown on every start.
+    fn consent(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x1f1d1a66))
+            .child(
+                step()
+                    .bg(rgb(theme::FIELD))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(heading("Tell everyone on the call"))
+                    .child(para(
+                        "Everyone on this call will be recorded and transcribed by Oz. \
+                         Tell them before you start.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.))
+                            .child(button("consent-start", "Start recording", true).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.update(cx, |app, cx| app.start_recording(cx))
+                                }),
+                            ))
+                            .child(button("consent-cancel", "Cancel", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.update(cx, |app, cx| app.cancel_consent(cx))
+                                }),
+                            )),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -352,6 +516,10 @@ impl MainView {
             ))
             .child(row("Settings file", app.config_path()))
             .child(row(
+                "Recordings",
+                app.services.spool.root().display().to_string(),
+            ))
+            .child(row(
                 "Tray",
                 if app.has_tray() {
                     "Shown. Closing this window keeps Oz Desktop running there.".to_owned()
@@ -365,9 +533,9 @@ impl MainView {
 
 impl Render for MainView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (phase, page) = {
+        let (phase, page, consent) = {
             let a = self.app.read(cx);
-            (a.phase, a.page)
+            (a.phase, a.page, a.consent)
         };
         let body = match phase {
             Phase::Welcome => self.welcome(cx),
@@ -395,7 +563,9 @@ impl Render for MainView {
             }
         };
         let centered = phase != Phase::Home;
+        let overlay = (consent && phase == Phase::Home).then(|| self.consent(cx));
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -409,5 +579,6 @@ impl Render for MainView {
                     .when(centered, |d| d.items_center().justify_center())
                     .child(body),
             )
+            .children(overlay)
     }
 }
