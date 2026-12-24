@@ -13,7 +13,7 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
     point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::*;
@@ -553,7 +553,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 0., 0.35))
+            (input.placeholder.clone(), rgb(theme::LILAC_DIM).into())
         } else {
             (content, style.color)
         };
@@ -607,7 +607,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(theme::ACCENT),
+                    rgb(theme::LAVENDER),
                 )),
             )
         } else {
@@ -623,7 +623,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x2f6fed40),
+                    rgba(0xb451db59),
                 )),
                 None,
             )
@@ -711,10 +711,11 @@ impl Render for TextInput {
                     .w_full()
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(px(6.))
+                    .rounded(px(8.))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::FIELD))
+                    .border_color(rgb(theme::INK_LINE))
+                    .bg(rgb(theme::INK_RAISED))
+                    .text_color(rgb(theme::LAVENDER))
                     .child(TextElement { input: cx.entity() }),
             )
     }

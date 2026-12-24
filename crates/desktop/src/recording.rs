@@ -22,6 +22,9 @@ const TRANSCRIPT_LINES: usize = 200;
 pub struct Recording {
     recorder: Option<Recorder>,
     pub status: Status,
+    /// The levels the meters show: the status levels, eased so the bars
+    /// drift instead of jumping on every tick.
+    pub meters: [f32; 2],
     /// Draft lines from the stream sockets, oldest first. Display only.
     pub transcript: Vec<DraftLine>,
     /// Why there is no live transcript, when there is none.
@@ -122,6 +125,15 @@ pub fn session_rows(spool: &Spool, recording: Option<&str>) -> Vec<SessionRow> {
     rows
 }
 
+/// Share of the gap to the new level the meter closes per tick: about two
+/// thirds of the way in half a second.
+const METER_EASE: f32 = 0.2;
+
+/// Moves a meter toward `level` by a fixed share per tick.
+pub fn ease(shown: f32, level: f32) -> f32 {
+    shown + (level.clamp(0.0, 1.0) - shown) * METER_EASE
+}
+
 /// The window's text for a session that ended on its own.
 fn ended_notice(reason: EndReason) -> Option<&'static str> {
     match reason {
@@ -212,6 +224,7 @@ impl OzApp {
                 });
                 self.recording = Some(Recording {
                     status: recorder.status(),
+                    meters: [0.0; 2],
                     recorder: Some(recorder),
                     transcript: Vec::new(),
                     stream_note: None,
@@ -312,6 +325,9 @@ impl OzApp {
         let second = status.elapsed_ms / 1000;
         let second_changed = second != rec.status.elapsed_ms / 1000;
         let ended = status.ended;
+        for (shown, level) in rec.meters.iter_mut().zip(status.levels) {
+            *shown = ease(*shown, level);
+        }
         rec.status = status;
         if let Some(reason) = ended {
             self.stop_recording(reason, cx);
@@ -339,6 +355,20 @@ impl OzApp {
 #[cfg(test)]
 mod draft_tests {
     use super::*;
+
+    #[test]
+    fn meters_ease_toward_the_level() {
+        let mut shown = 0.0;
+        shown = ease(shown, 1.0);
+        assert!((shown - 0.2).abs() < 1e-6);
+        for _ in 0..30 {
+            shown = ease(shown, 1.0);
+        }
+        assert!(shown > 0.99 && shown <= 1.0);
+        // Out-of-range levels do not push the bar past full or below empty.
+        assert!(ease(1.0, 4.0) <= 1.0);
+        assert!(ease(0.0, -1.0) >= 0.0);
+    }
 
     fn line(kind: StreamKind, start_ms: i64, text: &str, is_final: bool) -> DraftLine {
         DraftLine {

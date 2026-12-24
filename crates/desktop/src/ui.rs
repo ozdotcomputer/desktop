@@ -3,17 +3,21 @@
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px, rgb,
+    rgba, svg,
 };
 
 use crate::app::{Link, OzApp, Page, Phase};
+use crate::assets;
 use crate::recording::RecordError;
 use crate::text_input::TextInput;
 use crate::theme;
+use crate::titlebar::{self, TitleBar};
 use desktop_core::capture::StreamKind;
 use desktop_core::stream::DraftLine;
 
 pub struct MainView {
     app: Entity<OzApp>,
+    titlebar: Entity<TitleBar>,
     server_input: Entity<TextInput>,
     name_input: Entity<TextInput>,
     _observe: Subscription,
@@ -25,11 +29,13 @@ impl MainView {
             let a = app.read(cx);
             (a.server_url.clone(), a.hostname.clone())
         };
+        let titlebar = cx.new(|_| TitleBar::new("Oz Desktop"));
         let server_input = cx.new(|cx| TextInput::new("https://gateway.example.test", &server, cx));
         let name_input = cx.new(|cx| TextInput::new("This computer", &hostname, cx));
         let observe = cx.observe(&app, |_, _, cx| cx.notify());
         MainView {
             app,
+            titlebar,
             server_input,
             name_input,
             _observe: observe,
@@ -37,76 +43,150 @@ impl MainView {
     }
 }
 
-fn button(id: &'static str, label: &str, primary: bool) -> Stateful<Div> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Violet: the one main action on a screen.
+    Primary,
+    /// Lavender on Ink: a strong action that is not Oz's, such as Stop.
+    Strong,
+    /// An outlined, neutral action.
+    Secondary,
+}
+
+fn button(id: &'static str, label: &str, kind: Kind) -> Stateful<Div> {
     let base = div()
         .id(id)
-        .px(px(14.))
-        .py(px(8.))
-        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(16.))
+        .h(px(36.))
+        .rounded(px(8.))
         .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .child(SharedString::from(label.to_owned()));
-    if primary {
-        base.bg(rgb(theme::ACCENT))
-            .text_color(rgb(theme::ACCENT_TEXT))
-            .hover(|s| s.opacity(0.9))
-    } else {
-        base.border_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::FIELD))
-            .hover(|s| s.bg(rgb(theme::SIDEBAR)))
+    match kind {
+        Kind::Primary => base
+            .bg(rgb(theme::VIOLET))
+            .text_color(rgb(theme::INK))
+            .hover(|s| s.opacity(0.9)),
+        Kind::Strong => base
+            .bg(rgb(theme::LAVENDER))
+            .text_color(rgb(theme::INK))
+            .hover(|s| s.opacity(0.9)),
+        Kind::Secondary => base
+            .border_1()
+            .border_color(rgb(theme::INK_LINE))
+            .text_color(rgb(theme::TEXT))
+            .hover(|s| s.bg(rgb(theme::INK_RAISED))),
     }
 }
 
 fn heading(text: &str) -> Div {
     div()
-        .text_size(px(22.))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_family(theme::DISPLAY)
+        .text_size(px(28.))
+        .line_height(px(34.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(theme::LAVENDER))
         .child(SharedString::from(text.to_owned()))
 }
 
 fn para(text: &str) -> Div {
     div()
         .text_size(px(14.))
-        .text_color(rgb(theme::MUTED))
+        .line_height(px(22.))
+        .text_color(rgb(theme::LILAC))
+        .child(SharedString::from(text.to_owned()))
+}
+
+/// A line in a meaning color: pink for an error, amber for something still open.
+fn tinted(text: &str, color: u32) -> Div {
+    div()
+        .text_size(px(14.))
+        .line_height(px(22.))
+        .text_color(rgb(color))
         .child(SharedString::from(text.to_owned()))
 }
 
 fn error_line(error: Option<&String>) -> Option<Div> {
-    error.map(|e| {
-        div()
-            .text_size(px(14.))
-            .text_color(rgb(theme::DANGER))
-            .child(SharedString::from(e.clone()))
-    })
+    error.map(|e| tinted(e, theme::PINK))
 }
 
-/// A labelled level bar, 0..=1.
+/// Small uppercase group label, as in the docs sidebar.
+fn label(text: &str) -> Div {
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::LILAC_DIM))
+        .child(SharedString::from(text.to_uppercase()))
+}
+
+fn dot(color: u32) -> Div {
+    div().flex_none().size(px(8.)).rounded_full().bg(rgb(color))
+}
+
+/// A filled tag: Ink text on the color that carries the meaning.
+fn pill(text: &str, color: u32) -> Div {
+    div()
+        .flex_none()
+        .px(px(8.))
+        .py(px(1.))
+        .rounded_full()
+        .bg(rgb(color))
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::INK))
+        .child(SharedString::from(text.to_owned()))
+}
+
+fn mono(text: impl Into<SharedString>) -> Div {
+    div().font_family(theme::MONO).child(text.into())
+}
+
+/// A raised card with a hairline all round.
+fn card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(rgb(theme::INK_LINE))
+        .bg(rgb(theme::INK_RAISED))
+}
+
+/// Meter steps: the bar moves in 5% steps, so it reads as a level, not a
+/// moving waveform.
+const METER_STEPS: f32 = 20.0;
+
+/// A labelled level bar, 0..=1. Plain and static: a track and a fill.
 fn meter(label: &str, level: f32) -> Div {
-    let width = 260.0;
+    let level = (level.clamp(0.0, 1.0) * METER_STEPS).round() / METER_STEPS;
     div()
         .flex()
         .items_center()
-        .gap(px(12.))
-        .text_size(px(14.))
+        .gap(px(16.))
+        .text_size(px(13.))
         .child(
             div()
-                .w(px(100.))
-                .text_color(rgb(theme::MUTED))
+                .w(px(96.))
+                .flex_none()
+                .text_color(rgb(theme::LILAC))
                 .child(SharedString::from(label.to_owned())),
         )
         .child(
             div()
-                .w(px(width))
-                .h(px(10.))
-                .rounded(px(5.))
-                .bg(rgb(theme::SIDEBAR))
+                .flex_1()
+                .h(px(6.))
+                .rounded_full()
+                .bg(rgb(theme::INK_LINE))
                 .child(
                     div()
                         .h_full()
-                        .rounded(px(5.))
-                        .w(px(width * level.clamp(0.0, 1.0)))
-                        .bg(rgb(theme::ACCENT)),
+                        .rounded_full()
+                        .w(gpui::relative(level))
+                        .bg(rgb(theme::LILAC)),
                 ),
         )
 }
@@ -117,21 +197,23 @@ const TRANSCRIPT_SHOWN: usize = 12;
 /// The live transcript from the stream drafts. Mic lines are the member,
 /// system lines are the other side of the call.
 fn transcript(lines: &[DraftLine], note: Option<&String>) -> Div {
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .p(px(12.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .bg(rgb(theme::FIELD))
+    let mut list = card()
+        .gap(px(10.))
+        .p(px(16.))
         .text_size(px(14.))
+        .line_height(px(22.))
         .child(
             div()
-                .text_color(rgb(theme::MUTED))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Live transcript (a draft; Oz keeps its own)"),
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(label("Live transcript"))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::LILAC_DIM))
+                        .child("A draft. Oz keeps its own."),
+                ),
         );
     if lines.is_empty() && note.is_none() {
         list = list.child(para("Waiting for the first words."));
@@ -145,20 +227,23 @@ fn transcript(lines: &[DraftLine], note: Option<&String>) -> Div {
         list = list.child(
             div()
                 .flex()
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(
                     div()
-                        .w(px(40.))
+                        .w(px(36.))
                         .flex_none()
-                        .text_color(rgb(theme::MUTED))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::LILAC_DIM))
                         .child(who),
                 )
                 .child(
                     div()
+                        .flex_1()
                         .text_color(rgb(if l.is_final {
                             theme::TEXT
                         } else {
-                            theme::MUTED
+                            theme::LILAC_DIM
                         }))
                         .child(SharedString::from(l.text.clone())),
                 ),
@@ -172,32 +257,44 @@ fn record_error(e: RecordError, cx: &mut Context<MainView>) -> Div {
     let mut row = div().flex().gap(px(10.));
     if let Some(url) = e.settings {
         row = row.child(
-            button("open-settings", "Open System Settings", false).on_click(move |_, _, _| {
-                if let Err(err) = open::that_detached(url) {
-                    log::warn!("system settings did not open: {err}");
-                }
-            }),
+            button("open-settings", "Open System Settings", Kind::Secondary).on_click(
+                move |_, _, _| {
+                    if let Err(err) = open::that_detached(url) {
+                        log::warn!("system settings did not open: {err}");
+                    }
+                },
+            ),
         );
     }
-    row = row.child(button("dismiss-record-error", "Dismiss", false).on_click(
-        cx.listener(|this, _, _, cx| this.app.update(cx, |app, cx| app.dismiss_record_error(cx))),
-    ));
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_size(px(14.))
-                .text_color(rgb(theme::DANGER))
-                .child(SharedString::from(e.message)),
-        )
+    row = row.child(
+        button("dismiss-record-error", "Dismiss", Kind::Secondary).on_click(cx.listener(
+            |this, _, _, cx| this.app.update(cx, |app, cx| app.dismiss_record_error(cx)),
+        )),
+    );
+    card()
+        .gap(px(12.))
+        .p(px(16.))
+        .border_color(rgb(theme::PINK))
+        .child(tinted(&e.message, theme::PINK))
         .child(row)
 }
 
-/// A centered column for one first-run step.
+/// A column for one first-run step.
 fn step() -> Div {
-    div().flex().flex_col().gap(px(14.)).w(px(440.)).p(px(28.))
+    div().flex().flex_col().gap(px(16.)).w(px(460.)).p(px(32.))
+}
+
+/// "Step 1 of 3" over a first-run heading.
+fn step_marker(n: usize) -> Div {
+    div()
+        .font_family(theme::MONO)
+        .text_size(px(12.))
+        .text_color(rgb(theme::LILAC_DIM))
+        .child(SharedString::from(format!("Step {n} of 3")))
+}
+
+fn actions() -> Div {
+    div().flex().gap(px(10.)).pt(px(8.))
 }
 
 impl MainView {
@@ -208,16 +305,17 @@ impl MainView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(12.))
+                .gap(px(16.))
                 .px(px(16.))
                 .py(px(10.))
-                .bg(rgb(theme::NOTICE))
+                .bg(rgb(theme::INK_RAISED))
                 .border_b_1()
-                .border_color(rgb(theme::NOTICE_BORDER))
-                .text_size(px(14.))
+                .border_color(rgb(theme::INK_LINE))
+                .text_size(px(13.))
+                .line_height(px(20.))
                 .child(div().flex_1().child(SharedString::from(text)))
                 .child(
-                    button("dismiss-notice", "Dismiss", false).on_click(cx.listener(
+                    button("dismiss-notice", "Dismiss", Kind::Secondary).on_click(cx.listener(
                         |this, _, _, cx| this.app.update(cx, |app, cx| app.dismiss_notice(cx)),
                     )),
                 )
@@ -227,6 +325,14 @@ impl MainView {
 
     fn welcome(&self, cx: &mut Context<Self>) -> AnyElement {
         step()
+            .child(
+                svg()
+                    .path(assets::OZ)
+                    .w(px(64.))
+                    .h(px(48.))
+                    .mb(px(8.))
+                    .text_color(rgb(theme::VIOLET)),
+            )
             .child(heading("Welcome to Oz Desktop"))
             .child(para(
                 "Oz Desktop pairs this computer with your Oz, like a mic in the room. \
@@ -234,19 +340,18 @@ impl MainView {
                  only to the Oz you pair with.",
             ))
             .child(para("You sign in with your browser."))
-            .child(
-                div()
-                    .flex()
-                    .child(button("get-started", "Get started", true).on_click(
-                        cx.listener(|this, _, _, cx| this.app.update(cx, |app, cx| app.start(cx))),
-                    )),
-            )
+            .child(actions().child(
+                button("get-started", "Get started", Kind::Primary).on_click(
+                    cx.listener(|this, _, _, cx| this.app.update(cx, |app, cx| app.start(cx))),
+                ),
+            ))
             .into_any_element()
     }
 
     fn server(&self, cx: &mut Context<Self>) -> AnyElement {
         let error = self.app.read(cx).error.clone();
         step()
+            .child(step_marker(1))
             .child(heading("Your Oz server"))
             .child(para(
                 "The address of the Oz gateway you sign in at. If you run your own Oz, use its address.",
@@ -254,18 +359,21 @@ impl MainView {
             .child(self.server_input.clone())
             .children(error_line(error.as_ref()))
             .child(
-                div().flex().child(button("sign-in", "Sign in with your browser", true).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        let server = this.server_input.read(cx).text().to_owned();
-                        this.app.update(cx, |app, cx| app.sign_in(server, cx));
-                    }),
-                )),
+                actions().child(
+                    button("sign-in", "Sign in with your browser", Kind::Primary).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let server = this.server_input.read(cx).text().to_owned();
+                            this.app.update(cx, |app, cx| app.sign_in(server, cx));
+                        }),
+                    ),
+                ),
             )
             .into_any_element()
     }
 
     fn signing_in(&self, cx: &mut Context<Self>) -> AnyElement {
         step()
+            .child(step_marker(2))
             .child(heading("Finish signing in"))
             .child(para(
                 "Your browser opened the Oz sign-in page. Sign in there and allow Oz Desktop \
@@ -274,12 +382,21 @@ impl MainView {
             .child(
                 div()
                     .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(dot(theme::AMBER))
                     .child(
-                        button("cancel-sign-in", "Cancel", false).on_click(cx.listener(
-                            |this, _, _, cx| this.app.update(cx, |app, cx| app.cancel_sign_in(cx)),
-                        )),
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(theme::LILAC))
+                            .child("Waiting for the browser"),
                     ),
             )
+            .child(actions().child(
+                button("cancel-sign-in", "Cancel", Kind::Secondary).on_click(cx.listener(
+                    |this, _, _, cx| this.app.update(cx, |app, cx| app.cancel_sign_in(cx)),
+                )),
+            ))
             .into_any_element()
     }
 
@@ -289,107 +406,165 @@ impl MainView {
             (a.error.clone(), a.hostname.clone())
         };
         step()
+            .child(step_marker(3))
             .child(heading("Name this computer"))
             .child(para(
                 "This is the name people see in the Devices list in Oz.",
             ))
             .child(self.name_input.clone())
-            .child(para(&format!("Host name: {hostname}")))
-            .children(error_line(error.as_ref()))
             .child(
                 div()
                     .flex()
-                    .child(
-                        button("pair", "Pair this computer", true).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                let name = this.name_input.read(cx).text().to_owned();
-                                this.app.update(cx, |app, cx| app.pair(name, cx));
-                            },
-                        )),
-                    ),
+                    .gap(px(8.))
+                    .text_size(px(13.))
+                    .text_color(rgb(theme::LILAC_DIM))
+                    .child("Host name")
+                    .child(mono(hostname).text_color(rgb(theme::LILAC))),
             )
+            .children(error_line(error.as_ref()))
+            .child(actions().child(
+                button("pair", "Pair this computer", Kind::Primary).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let name = this.name_input.read(cx).text().to_owned();
+                        this.app.update(cx, |app, cx| app.pair(name, cx));
+                    },
+                )),
+            ))
             .into_any_element()
     }
 
     fn pairing(&self) -> AnyElement {
         step()
+            .child(step_marker(3))
             .child(heading("Pairing"))
-            .child(para("Getting a device token from your Oz..."))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(dot(theme::AMBER))
+                    .child(para("Getting a device token from your Oz.")),
+            )
             .into_any_element()
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let app = self.app.read(cx);
-        let status = match &app.link {
-            Link::Checking => "Connecting...".to_owned(),
-            Link::Online => "Connected".to_owned(),
-            Link::Offline(_) => "Offline".to_owned(),
+        let (link_color, link_text) = match &app.link {
+            Link::Checking => (theme::AMBER, "Connecting"),
+            Link::Online => (theme::TEAL, "Connected"),
+            Link::Offline(_) => (theme::PINK, "Offline"),
         };
-        let status = format!("{status} · {}", crate::uploads::queue_line(app.waiting));
+        let queue_color = if app.waiting > 0 {
+            theme::AMBER
+        } else {
+            theme::TEAL
+        };
+        let queue_text = crate::uploads::queue_line(app.waiting);
         let page = app.page;
         let rows = app.sessions.clone();
+        let count = rows.len();
         let list = if rows.is_empty() {
-            div().child("No sessions yet.").into_any_element()
+            div()
+                .px(px(8.))
+                .text_size(px(13.))
+                .text_color(rgb(theme::LILAC_DIM))
+                .child("No sessions yet.")
+                .into_any_element()
         } else {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(10.))
+                .gap(px(2.))
                 .children(rows.into_iter().map(|r| {
+                    let status = match r.status {
+                        "Recording" => pill(r.status, theme::VIOLET),
+                        "Uploading" => pill(r.status, theme::AMBER),
+                        _ => pill(r.status, theme::TEAL),
+                    };
                     div()
+                        .id(SharedString::from(format!("session-{}", r.id)))
                         .flex()
                         .flex_col()
+                        .gap(px(4.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .hover(|s| s.bg(rgb(theme::INK_RAISED)))
                         .child(
                             div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme::TEXT))
+                                .truncate()
                                 .child(SharedString::from(r.title)),
                         )
-                        .child(SharedString::from(format!("{} · {}", r.length, r.status)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    mono(r.length)
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::LILAC)),
+                                )
+                                .child(status),
+                        )
                 }))
                 .into_any_element()
+        };
+        let status_line = |color: u32, text: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(13.))
+                .text_color(rgb(theme::LILAC))
+                .child(dot(color))
+                .child(SharedString::from(text))
         };
         div()
             .flex()
             .flex_col()
-            .w(px(240.))
+            .flex_none()
+            .w(px(248.))
             .h_full()
-            .bg(rgb(theme::SIDEBAR))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::INK_LINE))
             .child(
                 div()
-                    .px(px(16.))
-                    .pt(px(18.))
-                    .pb(px(8.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::MUTED))
-                    .child("SESSIONS"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(18.))
+                    .pt(px(20.))
+                    .pb(px(10.))
+                    .child(label("Sessions"))
+                    .child(
+                        mono(count.to_string())
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::LILAC_DIM)),
+                    ),
             )
             .child(
                 div()
                     .id("sessions-list")
                     .flex_1()
                     .overflow_y_scroll()
-                    .px(px(16.))
-                    .text_size(px(13.))
-                    .text_color(rgb(theme::MUTED))
+                    .px(px(8.))
                     .child(list),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(10.))
                     .p(px(16.))
                     .border_t_1()
-                    .border_color(rgb(theme::BORDER))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(theme::MUTED))
-                            .child(SharedString::from(status)),
-                    )
+                    .border_color(rgb(theme::INK_LINE))
+                    .child(status_line(link_color, link_text.to_owned()))
+                    .child(status_line(queue_color, queue_text))
                     .child(
                         button(
                             "toggle-settings",
@@ -398,8 +573,9 @@ impl MainView {
                             } else {
                                 "Settings"
                             },
-                            false,
+                            Kind::Secondary,
                         )
+                        .mt(px(4.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let next = if page == Page::Settings {
                                 Page::Sessions
@@ -426,7 +602,7 @@ impl MainView {
             .filter(|_| app.waiting > 0)
             .map(|p| format!("{} chunks wait to upload: {p}", app.waiting));
         let Some(rec) = app.recording.as_ref() else {
-            return step()
+            return page()
                 .child(heading("Record a call"))
                 .child(para(
                     "Turn recording on when a call starts. Oz Desktop records your microphone \
@@ -435,18 +611,12 @@ impl MainView {
                 ))
                 .children(error.map(|e| record_error(e, cx)))
                 .children(error_line(offline.as_ref()))
-                .children(upload_problem.map(|p| para(&p)))
-                .child(
-                    div()
-                        .flex()
-                        .child(
-                            button("record", "Start recording", true).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.app.update(cx, |app, cx| app.toggle_recording(cx))
-                                },
-                            )),
-                        ),
-                )
+                .children(upload_problem.map(|p| tinted(&p, theme::AMBER)))
+                .child(actions().child(
+                    button("record", "Start recording", Kind::Primary).on_click(cx.listener(
+                        |this, _, _, cx| this.app.update(cx, |app, cx| app.toggle_recording(cx)),
+                    )),
+                ))
                 .into_any_element();
         };
         let st = &rec.status;
@@ -455,150 +625,233 @@ impl MainView {
              1 GB is free. Nothing recorded so far is removed."
                 .to_owned()
         });
-        step()
-            .w(px(520.))
-            .child(heading("Recording"))
-            .child(
-                div()
-                    .text_size(px(32.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(SharedString::from(desktop_core::time::clock(st.elapsed_ms))),
-            )
-            .child(meter("Microphone", st.levels[0]))
-            .child(meter("Call audio", st.levels[1]))
-            .children(error_line(paused.as_ref()))
-            .children(st.problems.iter().map(|p| para(p)))
-            .children(error_line(offline.as_ref()))
+        page()
             .child(
                 div()
                     .flex()
-                    .child(button("stop", "Stop recording", true).on_click(cx.listener(
-                        |this, _, _, cx| this.app.update(cx, |app, cx| app.toggle_recording(cx)),
-                    ))),
+                    .items_center()
+                    .gap(px(8.))
+                    .child(dot(theme::VIOLET))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::LILAC))
+                            .child(if st.paused.is_some() {
+                                "Recording paused"
+                            } else {
+                                "Recording"
+                            }),
+                    ),
+            )
+            .child(
+                mono(desktop_core::time::clock(st.elapsed_ms))
+                    .text_size(px(44.))
+                    .line_height(px(52.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::LAVENDER)),
+            )
+            .child(
+                card()
+                    .gap(px(14.))
+                    .p(px(16.))
+                    .child(meter("Microphone", rec.meters[0]))
+                    .child(meter("Call audio", rec.meters[1])),
+            )
+            .children(paused.map(|p| tinted(&p, theme::AMBER)))
+            .children(st.problems.iter().map(|p| para(p)))
+            .children(error_line(offline.as_ref()))
+            .child(
+                actions().child(button("stop", "Stop recording", Kind::Strong).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |app, cx| app.toggle_recording(cx))
+                    }),
+                )),
             )
             .child(transcript(&rec.transcript, rec.stream_note.as_ref()))
             .into_any_element()
     }
 
-    /// The consent reminder, shown on every start.
-    fn consent(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::rgba(0x1f1d1a66))
-            .child(
-                step()
-                    .bg(rgb(theme::FIELD))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .child(heading("Tell everyone on the call"))
-                    .child(para(
-                        "Everyone on this call will be recorded and transcribed by Oz. \
-                         Tell them before you start.",
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.))
-                            .child(button("consent-start", "Start recording", true).on_click(
+    /// The consent reminder, shown on every start. It dims everything under
+    /// the title bar, so the window can still be moved and closed.
+    fn consent(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        titlebar::round_bottom_like_window(
+            div()
+                .absolute()
+                .top(titlebar::HEIGHT)
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x150d18c0)),
+            window,
+        )
+        .child(
+            card()
+                .gap(px(16.))
+                .w(px(440.))
+                .p(px(28.))
+                .rounded(px(16.))
+                .child(heading("Tell everyone on the call"))
+                .child(para(
+                    "Everyone on this call will be recorded and transcribed by Oz. \
+                     Tell them before you start.",
+                ))
+                .child(
+                    actions()
+                        .child(
+                            button("consent-start", "Start recording", Kind::Primary).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.app.update(cx, |app, cx| app.start_recording(cx))
                                 }),
-                            ))
-                            .child(button("consent-cancel", "Cancel", false).on_click(
+                            ),
+                        )
+                        .child(
+                            button("consent-cancel", "Cancel", Kind::Secondary).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.app.update(cx, |app, cx| app.cancel_consent(cx))
                                 }),
-                            )),
-                    ),
-            )
-            .into_any_element()
+                            ),
+                        ),
+                ),
+        )
+        .into_any_element()
     }
 
     fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let app = self.app.read(cx);
-        let row = |label: &str, value: String| {
+        let field = |label: &str, value: String, is_mono: bool| {
+            let mut v = div()
+                .flex_1()
+                .min_w_0()
+                .text_color(rgb(theme::TEXT))
+                .child(SharedString::from(value));
+            if is_mono {
+                v = v.font_family(theme::MONO).text_size(px(12.));
+            }
             div()
                 .flex()
-                .gap(px(12.))
-                .text_size(px(14.))
+                .items_center()
+                .gap(px(16.))
+                .px(px(16.))
+                .py(px(10.))
+                .text_size(px(13.))
                 .child(
                     div()
                         .w(px(120.))
-                        .text_color(rgb(theme::MUTED))
+                        .flex_none()
+                        .text_color(rgb(theme::LILAC))
                         .child(SharedString::from(label.to_owned())),
                 )
-                .child(div().flex_1().child(SharedString::from(value)))
+                .child(v)
         };
-        let section = |title: &str| {
+        let group = |title: &str, fields: Vec<Div>| {
+            let n = fields.len();
             div()
-                .pt(px(8.))
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::MUTED))
-                .child(SharedString::from(title.to_uppercase()))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(label(title))
+                .child(
+                    card().children(fields.into_iter().enumerate().map(|(i, f)| {
+                        f.when(i + 1 < n, |f| {
+                            f.border_b_1().border_color(rgb(theme::INK_LINE))
+                        })
+                    })),
+                )
         };
         let device = app.device.clone();
-        let mut col = step().w(px(520.)).child(heading("Settings"));
+        let mut col = page().child(heading("Settings"));
         if let Some(d) = &device {
             col = col
-                .child(section("Account"))
-                .child(row("Runtime", d.runtime_id.clone()))
-                .child(row("Server", app.server_url.clone()))
-                .child(section("This computer"))
-                .child(row("Name", d.name.clone()))
-                .child(row("Host name", d.hostname.clone()))
-                .child(row(
-                    "Device id",
-                    d.device_id
-                        .clone()
-                        .unwrap_or_else(|| "Not reported yet".to_owned()),
+                .child(group(
+                    "Account",
+                    vec![
+                        field("Runtime", d.runtime_id.clone(), true),
+                        field("Server", app.server_url.clone(), true),
+                    ],
                 ))
-                .child(row("Device URL", d.device_base_url.clone()))
+                .child(group(
+                    "This computer",
+                    vec![
+                        field("Name", d.name.clone(), false),
+                        field("Host name", d.hostname.clone(), true),
+                        field(
+                            "Device id",
+                            d.device_id
+                                .clone()
+                                .unwrap_or_else(|| "Not reported yet".to_owned()),
+                            d.device_id.is_some(),
+                        ),
+                        field("Device URL", d.device_base_url.clone(), true),
+                    ],
+                ))
                 .child(
-                    div().flex().pt(px(4.)).child(
-                        button("unpair", "Unpair this computer", false)
-                            .text_color(rgb(theme::DANGER))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app.update(cx, |app, cx| app.unpair(cx))
-                            })),
-                    ),
-                )
-                .child(para(
-                    "Unpairing removes the device token from this computer's keychain. \
-                     Remove the device in Oz's Devices list to revoke it on the server too.",
-                ));
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(para(
+                            "Unpairing removes the device token from this computer's keychain. \
+                             Remove the device in Oz's Devices list to revoke it on the server too.",
+                        ))
+                        .child(
+                            div().flex().child(
+                                button("unpair", "Unpair this computer", Kind::Secondary)
+                                    .text_color(rgb(theme::PINK))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.update(cx, |app, cx| app.unpair(cx))
+                                    })),
+                            ),
+                        ),
+                );
         }
-        col.child(section("About"))
-            .child(row(
-                "Version",
-                format!("Oz Desktop {}", desktop_core::VERSION),
-            ))
-            .child(row("Settings file", app.config_path()))
-            .child(row(
-                "Recordings",
-                app.services.spool.root().display().to_string(),
-            ))
-            .child(row(
-                "Tray",
-                if app.has_tray() {
-                    "Shown. Closing this window keeps Oz Desktop running there.".to_owned()
-                } else {
-                    "Not available on this desktop. Closing this window quits.".to_owned()
-                },
-            ))
-            .into_any_element()
+        col.child(group(
+            "About",
+            vec![
+                field(
+                    "Version",
+                    format!("Oz Desktop {}", desktop_core::VERSION),
+                    false,
+                ),
+                field("Settings file", app.config_path(), true),
+                field(
+                    "Recordings",
+                    app.services.spool.root().display().to_string(),
+                    true,
+                ),
+                field(
+                    "Tray",
+                    if app.has_tray() {
+                        "Shown. Closing this window keeps Oz Desktop running there.".to_owned()
+                    } else {
+                        "Not available on this desktop. Closing this window quits.".to_owned()
+                    },
+                    false,
+                ),
+            ],
+        ))
+        .into_any_element()
     }
 }
 
+/// A column for a page in the main area.
+fn page() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(20.))
+        .w_full()
+        .max_w(px(680.))
+        .mx_auto()
+        .px(px(40.))
+        .py(px(36.))
+}
+
 impl Render for MainView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (phase, page, consent) = {
             let a = self.app.read(cx);
             (a.phase, a.page, a.consent)
@@ -622,6 +875,7 @@ impl Render for MainView {
                         div()
                             .id("content")
                             .flex_1()
+                            .min_w_0()
                             .overflow_y_scroll()
                             .child(content),
                     )
@@ -629,22 +883,25 @@ impl Render for MainView {
             }
         };
         let centered = phase != Phase::Home;
-        let overlay = (consent && phase == Phase::Home).then(|| self.consent(cx));
-        div()
+        let overlay = (consent && phase == Phase::Home).then(|| self.consent(window, cx));
+        let content = div()
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme::BACKGROUND))
+            .font_family(theme::UI)
             .text_color(rgb(theme::TEXT))
+            .child(self.titlebar.clone())
             .children(self.notice(cx))
             .child(
                 div()
                     .flex()
                     .flex_1()
+                    .min_h_0()
                     .when(centered, |d| d.items_center().justify_center())
                     .child(body),
             )
-            .children(overlay)
+            .children(overlay);
+        titlebar::frame(content, window)
     }
 }
