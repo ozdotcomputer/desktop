@@ -1,6 +1,7 @@
 //! Oz Desktop: pairs this computer with an Oz runtime and lives in the tray.
 
 mod app;
+mod recording;
 mod text_input;
 mod theme;
 mod tray;
@@ -11,13 +12,14 @@ use std::sync::Arc;
 use desktop_core::config::ConfigStore;
 use desktop_core::device;
 use desktop_core::secrets::KeyringStore;
+use desktop_core::spool::Spool;
 use gpui::{
     App, AppContext, Bounds, Entity, Global, KeyBinding, QuitMode, TitlebarOptions, WindowBounds,
     WindowHandle, WindowOptions, actions, px, size,
 };
 
 use crate::app::{OzApp, Services, Startup};
-use crate::tray::{TrayEvent, TrayState};
+use crate::tray::{TrayEvent, TrayModel, TrayState};
 use crate::ui::MainView;
 
 actions!(oz_desktop, [Quit]);
@@ -44,13 +46,37 @@ fn main() {
         log::error!("no home directory, so there is nowhere to keep settings");
         std::process::exit(1);
     };
+    let Some(spool) = Spool::default_location() else {
+        log::error!("no home directory, so there is nowhere to keep recordings");
+        std::process::exit(1);
+    };
     let services = Services {
         rt: rt.handle().clone(),
         http: desktop_core::http::client(),
         secrets: Arc::new(KeyringStore::device_token()),
         config,
+        spool,
     };
-    let startup = load_startup(&services);
+    let mut startup = load_startup(&services);
+    // A recording a crash or quit left open ends now, with what is on disk.
+    match services
+        .spool
+        .recover(desktop_core::time::unix_ms(std::time::SystemTime::now()))
+    {
+        Ok(r) if !r.sessions.is_empty() => {
+            log::info!(
+                "ended {} open session(s), {} piece(s) queued",
+                r.sessions.len(),
+                r.pieces
+            );
+            startup.notice.get_or_insert_with(|| {
+                "Oz Desktop closed while recording. That recording is ended and its audio is kept."
+                    .to_owned()
+            });
+        }
+        Ok(_) => {}
+        Err(e) => log::error!("recordings on disk not checked: {e}"),
+    }
 
     // `rt` stays owned here, not by the closure: GPUI drops the closure once it
     // has run, and dropping the runtime would cancel every network task.
@@ -60,10 +86,14 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
-        let initial = if startup.paired.is_some() {
-            TrayState::Idle
-        } else {
-            TrayState::SignedOut
+        let initial = TrayModel {
+            state: if startup.paired.is_some() {
+                TrayState::Idle
+            } else {
+                TrayState::SignedOut
+            },
+            can_record: startup.paired.is_some(),
+            elapsed: None,
         };
         let tray = tray::spawn(&services.rt, initial, events_tx);
         // With a tray, closing the window keeps the app running in it.
@@ -83,6 +113,13 @@ fn main() {
                 let app = app.clone();
                 cx.update(|cx| match event {
                     TrayEvent::Open => open_main_window(app, cx),
+                    TrayEvent::ToggleRecording => {
+                        // Starting shows the consent reminder, which is in the window.
+                        if !app.read(cx).is_recording() {
+                            open_main_window(app.clone(), cx);
+                        }
+                        app.update(cx, |app, cx| app.toggle_recording(cx));
+                    }
                     TrayEvent::Quit => cx.quit(),
                 });
             }

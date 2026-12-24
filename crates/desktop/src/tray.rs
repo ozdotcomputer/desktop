@@ -11,10 +11,6 @@ use tokio::sync::mpsc::UnboundedSender;
 pub enum TrayState {
     SignedOut,
     Idle,
-    #[expect(
-        dead_code,
-        reason = "recording arrives with capture in a later version"
-    )]
     Recording,
     Offline,
 }
@@ -40,15 +36,38 @@ impl TrayState {
     }
 }
 
+/// Everything the item shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayModel {
+    pub state: TrayState,
+    /// Paired, so the record item works.
+    pub can_record: bool,
+    /// Elapsed time while recording.
+    pub elapsed: Option<String>,
+}
+
+impl TrayModel {
+    pub fn status_line(&self) -> String {
+        format!("{TITLE}: {}", self.state.label())
+    }
+
+    pub fn record_label(&self) -> String {
+        match &self.elapsed {
+            Some(t) => format!("Stop recording ({t})"),
+            None => "Start recording...".to_owned(),
+        }
+    }
+}
+
 /// What the user picked in the item's menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
+    ToggleRecording,
     Quit,
 }
 
 const TITLE: &str = "Oz Desktop";
-const RECORD_LABEL: &str = "Start recording (coming later)";
 
 /// A filled dot on a transparent square, RGBA.
 pub fn dot_rgba(size: u32, [r, g, b]: [u8; 3]) -> Vec<u8> {
@@ -74,7 +93,7 @@ mod platform {
     use super::*;
 
     struct Item {
-        state: TrayState,
+        model: TrayModel,
         events: UnboundedSender<TrayEvent>,
     }
 
@@ -91,14 +110,14 @@ mod platform {
         }
 
         fn title(&self) -> String {
-            format!("{TITLE}: {}", self.state.label())
+            self.model.status_line()
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
             [22u32, 32, 48]
                 .into_iter()
                 .map(|size| {
-                    let mut data = dot_rgba(size, self.state.color());
+                    let mut data = dot_rgba(size, self.model.state.color());
                     // RGBA to ARGB, network byte order.
                     for px in data.as_chunks_mut::<4>().0 {
                         px.rotate_right(1);
@@ -115,7 +134,7 @@ mod platform {
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip {
                 title: TITLE.into(),
-                description: self.state.label().into(),
+                description: self.model.state.label().into(),
                 ..Default::default()
             }
         }
@@ -133,8 +152,9 @@ mod platform {
                 }
                 .into(),
                 StandardItem {
-                    label: RECORD_LABEL.into(),
-                    enabled: false,
+                    label: self.model.record_label(),
+                    enabled: self.model.can_record,
+                    activate: Box::new(|item: &mut Self| item.send(TrayEvent::ToggleRecording)),
                     ..Default::default()
                 }
                 .into(),
@@ -161,20 +181,20 @@ mod platform {
     }
 
     impl Tray {
-        pub fn set_state(&self, state: TrayState) {
+        pub fn set(&self, model: TrayModel) {
             let handle = self.handle.clone();
             self.rt.spawn(async move {
-                handle.update(|item| item.state = state).await;
+                handle.update(|item| item.model = model).await;
             });
         }
     }
 
     pub fn spawn(
         rt: &tokio::runtime::Handle,
-        state: TrayState,
+        model: TrayModel,
         events: UnboundedSender<TrayEvent>,
     ) -> Option<Tray> {
-        match rt.block_on(Item { state, events }.spawn()) {
+        match rt.block_on(Item { model, events }.spawn()) {
             Ok(handle) => Some(Tray {
                 handle,
                 rt: rt.clone(),
@@ -197,6 +217,7 @@ mod platform {
     pub struct Tray {
         icon: TrayIcon,
         status: MenuItem,
+        record: MenuItem,
     }
 
     fn icon(state: TrayState) -> Option<Icon> {
@@ -204,9 +225,11 @@ mod platform {
     }
 
     impl Tray {
-        pub fn set_state(&self, state: TrayState) {
-            self.status.set_text(format!("{TITLE}: {}", state.label()));
-            if let Err(e) = self.icon.set_icon(icon(state)) {
+        pub fn set(&self, model: TrayModel) {
+            self.status.set_text(model.status_line());
+            self.record.set_text(model.record_label());
+            self.record.set_enabled(model.can_record);
+            if let Err(e) = self.icon.set_icon(icon(model.state)) {
                 log::warn!("menu bar icon not updated: {e}");
             }
         }
@@ -214,11 +237,12 @@ mod platform {
 
     pub fn spawn(
         _rt: &tokio::runtime::Handle,
-        state: TrayState,
+        model: TrayModel,
         events: UnboundedSender<TrayEvent>,
     ) -> Option<Tray> {
-        let status = MenuItem::new(format!("{TITLE}: {}", state.label()), false, None);
-        let record = MenuItem::new(RECORD_LABEL, false, None);
+        let state = model.state;
+        let status = MenuItem::new(model.status_line(), false, None);
+        let record = MenuItem::new(model.record_label(), model.can_record, None);
         let open = MenuItem::new("Open Oz Desktop", true, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
@@ -228,9 +252,12 @@ mod platform {
             return None;
         }
         let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
+        let record_id = record.id().clone();
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
             let picked = if event.id == open_id {
                 TrayEvent::Open
+            } else if event.id == record_id {
+                TrayEvent::ToggleRecording
             } else if event.id == quit_id {
                 TrayEvent::Quit
             } else {
@@ -246,7 +273,11 @@ mod platform {
             builder = builder.with_icon(icon);
         }
         match builder.build() {
-            Ok(icon) => Some(Tray { icon, status }),
+            Ok(icon) => Some(Tray {
+                icon,
+                status,
+                record,
+            }),
             Err(e) => {
                 log::warn!("no menu bar item, using the window only: {e}");
                 None
@@ -269,5 +300,19 @@ mod tests {
         let at = |x: u32, y: u32| &px[((y * size + x) * 4) as usize..][..4];
         assert_eq!(at(11, 11), &[1, 2, 3, 255]);
         assert_eq!(at(0, 0)[3], 0);
+    }
+
+    #[test]
+    fn record_item_shows_the_elapsed_time() {
+        let mut m = TrayModel {
+            state: TrayState::Idle,
+            can_record: true,
+            elapsed: None,
+        };
+        assert_eq!(m.record_label(), "Start recording...");
+        m.state = TrayState::Recording;
+        m.elapsed = Some("1:05".into());
+        assert_eq!(m.record_label(), "Stop recording (1:05)");
+        assert_eq!(m.status_line(), "Oz Desktop: Recording");
     }
 }

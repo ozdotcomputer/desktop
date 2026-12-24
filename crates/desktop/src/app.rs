@@ -8,9 +8,11 @@ use desktop_core::heartbeat::{self, Beat};
 use desktop_core::http::check_base_url;
 use desktop_core::oauth::{self, SignedIn};
 use desktop_core::secrets::SecretStore;
+use desktop_core::spool::Spool;
 use gpui::{Context, Task};
 
-use crate::tray::{Tray, TrayState};
+use crate::recording::{RecordError, Recording, SessionRow};
+use crate::tray::{Tray, TrayModel, TrayState};
 
 /// What the app needs from outside the UI. Cheap to clone.
 #[derive(Clone)]
@@ -20,6 +22,8 @@ pub struct Services {
     pub http: reqwest::Client,
     pub secrets: Arc<dyn SecretStore>,
     pub config: ConfigStore,
+    /// Recorded audio on disk.
+    pub spool: Spool,
 }
 
 /// Where the window is.
@@ -49,7 +53,7 @@ pub enum Link {
 }
 
 pub struct OzApp {
-    services: Services,
+    pub(crate) services: Services,
     pub phase: Phase,
     pub page: Page,
     /// The current first-run step's error.
@@ -64,6 +68,12 @@ pub struct OzApp {
     sign_in_job: Option<tokio::task::AbortHandle>,
     heartbeat: Option<Task<()>>,
     tray: Option<Tray>,
+    pub recording: Option<Recording>,
+    /// The consent reminder is open.
+    pub consent: bool,
+    pub record_error: Option<RecordError>,
+    pub sessions: Vec<SessionRow>,
+    pub(crate) ticker: Option<Task<()>>,
 }
 
 /// What the app found on start.
@@ -94,7 +104,13 @@ impl OzApp {
             sign_in_job: None,
             heartbeat: None,
             tray,
+            recording: None,
+            consent: false,
+            record_error: None,
+            sessions: Vec::new(),
+            ticker: None,
         };
+        app.refresh_sessions();
         if let Some(paired) = startup.paired {
             app.enter_home(paired, cx);
         }
@@ -113,18 +129,30 @@ impl OzApp {
     pub fn tray_state(&self) -> TrayState {
         match (&self.device, &self.link) {
             (None, _) => TrayState::SignedOut,
+            (Some(_), _) if self.is_recording() => TrayState::Recording,
             (Some(_), Link::Offline(_)) => TrayState::Offline,
             (Some(_), _) => TrayState::Idle,
         }
     }
 
-    fn sync_tray(&self) {
-        if let Some(tray) = &self.tray {
-            tray.set_state(self.tray_state());
+    pub(crate) fn tray_model(&self) -> TrayModel {
+        TrayModel {
+            state: self.tray_state(),
+            can_record: self.device.is_some(),
+            elapsed: self
+                .recording
+                .as_ref()
+                .map(|r| desktop_core::time::clock(r.status.elapsed_ms)),
         }
     }
 
-    fn changed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_tray(&self) {
+        if let Some(tray) = &self.tray {
+            tray.set(self.tray_model());
+        }
+    }
+
+    pub(crate) fn changed(&mut self, cx: &mut Context<Self>) {
         self.sync_tray();
         cx.notify();
     }
@@ -346,6 +374,14 @@ impl OzApp {
     }
 
     fn forget_device(&mut self) {
+        // The audio stays on disk and waits for the next pairing.
+        if let Some(rec) = self.recording.take() {
+            self.ticker = None;
+            if let Err(e) = rec.finish(desktop_core::spool::EndReason::SignedOut) {
+                log::error!("recording not closed cleanly: {e}");
+            }
+        }
+        self.consent = false;
         self.device = None;
         self.link = Link::Checking;
         // Done in place, not in the background, so a quick re-pair cannot
