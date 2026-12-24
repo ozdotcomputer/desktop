@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use tokio::sync::Notify;
+
 use desktop_core::config::{ConfigStore, PairedDevice};
 use desktop_core::device::{self, Paired};
 use desktop_core::heartbeat::{self, Beat};
@@ -74,6 +76,13 @@ pub struct OzApp {
     pub record_error: Option<RecordError>,
     pub sessions: Vec<SessionRow>,
     pub(crate) ticker: Option<Task<()>>,
+    /// Pieces waiting for upload.
+    pub waiting: usize,
+    /// Why the last upload failed, until one succeeds.
+    pub upload_problem: Option<String>,
+    pub(crate) upload_wake: Arc<Notify>,
+    pub(crate) uploader: Option<tokio::task::AbortHandle>,
+    pub(crate) upload_events: Option<Task<()>>,
 }
 
 /// What the app found on start.
@@ -109,6 +118,11 @@ impl OzApp {
             record_error: None,
             sessions: Vec::new(),
             ticker: None,
+            waiting: 0,
+            upload_problem: None,
+            upload_wake: Arc::new(Notify::new()),
+            uploader: None,
+            upload_events: None,
         };
         app.refresh_sessions();
         if let Some(paired) = startup.paired {
@@ -131,6 +145,7 @@ impl OzApp {
             (None, _) => TrayState::SignedOut,
             (Some(_), _) if self.is_recording() => TrayState::Recording,
             (Some(_), Link::Offline(_)) => TrayState::Offline,
+            (Some(_), _) if self.waiting > 0 => TrayState::Uploading,
             (Some(_), _) => TrayState::Idle,
         }
     }
@@ -143,6 +158,7 @@ impl OzApp {
                 .recording
                 .as_ref()
                 .map(|r| desktop_core::time::clock(r.status.elapsed_ms)),
+            waiting: self.waiting,
         }
     }
 
@@ -298,7 +314,10 @@ impl OzApp {
         self.page = Page::Sessions;
         self.link = Link::Checking;
         match paired.client() {
-            Ok(client) => self.start_heartbeat(client, cx),
+            Ok(client) => {
+                self.start_uploader(client.clone(), cx);
+                self.start_heartbeat(client, cx);
+            }
             Err(e) => self.link = Link::Offline(e.to_string()),
         }
         self.device = Some(paired.device);
@@ -342,13 +361,8 @@ impl OzApp {
                 }
             }
             Beat::Removed => {
-                self.forget_device();
-                self.phase = Phase::Server;
-                self.notice = Some(
-                    "This computer was removed from Oz, or paired again somewhere else. \
-                     Sign in to pair it again."
-                        .to_owned(),
-                );
+                self.stop_recording(desktop_core::spool::EndReason::SignedOut, cx);
+                self.device_removed();
             }
             Beat::UpgradeRequired => {
                 self.link = Link::Offline(
@@ -359,6 +373,19 @@ impl OzApp {
             Beat::Offline(reason) => self.link = Link::Offline(reason),
         }
         self.changed(cx);
+    }
+
+    /// 401 from the runtime: the token is gone. Recorded audio stays queued
+    /// for the next pairing.
+    pub(crate) fn device_removed(&mut self) {
+        self.heartbeat = None;
+        self.forget_device();
+        self.phase = Phase::Server;
+        self.notice = Some(
+            "This computer was removed from Oz, or paired again somewhere else. \
+             Recording stopped and its audio is kept on this computer. Sign in to pair it again."
+                .to_owned(),
+        );
     }
 
     /// Unpairs locally. The runtime lists the device until someone removes it.
@@ -382,6 +409,7 @@ impl OzApp {
             }
         }
         self.consent = false;
+        self.stop_uploader();
         self.device = None;
         self.link = Link::Checking;
         // Done in place, not in the background, so a quick re-pair cannot

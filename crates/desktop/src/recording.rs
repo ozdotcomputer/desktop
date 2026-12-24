@@ -83,7 +83,7 @@ pub fn session_rows(spool: &Spool, recording: Option<&str>) -> Vec<SessionRow> {
                 status: if live {
                     "Recording"
                 } else if waiting {
-                    "Saved on this computer"
+                    "Uploading"
                 } else {
                     "Sent"
                 },
@@ -148,7 +148,11 @@ impl OzApp {
             .into_iter()
             .map(|k| (k, capture::platform_source(k)))
             .collect();
-        match Recorder::start(&spool, sources, Options::default()) {
+        let opts = Options {
+            on_piece: Some(self.piece_done_hook()),
+            ..Options::default()
+        };
+        match Recorder::start(&spool, sources, opts) {
             Ok(recorder) => {
                 self.record_error = None;
                 self.recording = Some(Recording {
@@ -209,7 +213,8 @@ impl OzApp {
             return false;
         };
         let status = recorder.status();
-        let second_changed = status.elapsed_ms / 1000 != rec.status.elapsed_ms / 1000;
+        let second = status.elapsed_ms / 1000;
+        let second_changed = second != rec.status.elapsed_ms / 1000;
         let ended = status.ended;
         rec.status = status;
         if let Some(reason) = ended {
@@ -217,14 +222,20 @@ impl OzApp {
             return false;
         }
         if second_changed {
+            // The sidebar and queue count come from disk; every 2 s is enough.
+            if second % 2 == 0 {
+                self.refresh_sessions();
+            }
             self.sync_tray();
         }
         cx.notify();
         true
     }
 
+    /// Rereads the sessions and the upload queue from disk.
     pub fn refresh_sessions(&mut self) {
         let live = self.recording.as_ref().map(|r| r.status.session_id.clone());
         self.sessions = session_rows(&self.services.spool, live.as_deref());
+        self.waiting = self.services.spool.queue().map(|q| q.len()).unwrap_or(0);
     }
 }

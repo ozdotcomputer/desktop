@@ -12,6 +12,8 @@ pub enum TrayState {
     SignedOut,
     Idle,
     Recording,
+    /// Chunks are waiting for upload.
+    Uploading,
     Offline,
 }
 
@@ -21,6 +23,7 @@ impl TrayState {
             TrayState::SignedOut => "Not signed in",
             TrayState::Idle => "Idle",
             TrayState::Recording => "Recording",
+            TrayState::Uploading => "Uploading",
             TrayState::Offline => "Offline",
         }
     }
@@ -31,6 +34,7 @@ impl TrayState {
             TrayState::SignedOut => [0x8a, 0x84, 0x7b],
             TrayState::Idle => [0x2f, 0x9e, 0x5b],
             TrayState::Recording => [0xd9, 0x30, 0x25],
+            TrayState::Uploading => [0x2f, 0x6f, 0xed],
             TrayState::Offline => [0xe0, 0x9b, 0x1a],
         }
     }
@@ -44,11 +48,17 @@ pub struct TrayModel {
     pub can_record: bool,
     /// Elapsed time while recording.
     pub elapsed: Option<String>,
+    /// Pieces waiting for upload.
+    pub waiting: usize,
 }
 
 impl TrayModel {
     pub fn status_line(&self) -> String {
         format!("{TITLE}: {}", self.state.label())
+    }
+
+    pub fn queue_line(&self) -> String {
+        crate::uploads::queue_line(self.waiting)
     }
 
     pub fn record_label(&self) -> String {
@@ -158,6 +168,12 @@ mod platform {
                     ..Default::default()
                 }
                 .into(),
+                StandardItem {
+                    label: self.model.queue_line(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
                 MenuItem::Separator,
                 StandardItem {
                     label: "Open Oz Desktop".into(),
@@ -218,6 +234,7 @@ mod platform {
         icon: TrayIcon,
         status: MenuItem,
         record: MenuItem,
+        queue: MenuItem,
     }
 
     fn icon(state: TrayState) -> Option<Icon> {
@@ -229,6 +246,7 @@ mod platform {
             self.status.set_text(model.status_line());
             self.record.set_text(model.record_label());
             self.record.set_enabled(model.can_record);
+            self.queue.set_text(model.queue_line());
             if let Err(e) = self.icon.set_icon(icon(model.state)) {
                 log::warn!("menu bar icon not updated: {e}");
             }
@@ -243,11 +261,12 @@ mod platform {
         let state = model.state;
         let status = MenuItem::new(model.status_line(), false, None);
         let record = MenuItem::new(model.record_label(), model.can_record, None);
+        let queue = MenuItem::new(model.queue_line(), false, None);
         let open = MenuItem::new("Open Oz Desktop", true, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
         let separator = PredefinedMenuItem::separator();
-        if let Err(e) = menu.append_items(&[&status, &record, &separator, &open, &quit]) {
+        if let Err(e) = menu.append_items(&[&status, &record, &queue, &separator, &open, &quit]) {
             log::warn!("menu bar menu not built: {e}");
             return None;
         }
@@ -277,6 +296,7 @@ mod platform {
                 icon,
                 status,
                 record,
+                queue,
             }),
             Err(e) => {
                 log::warn!("no menu bar item, using the window only: {e}");
@@ -308,6 +328,7 @@ mod tests {
             state: TrayState::Idle,
             can_record: true,
             elapsed: None,
+            waiting: 0,
         };
         assert_eq!(m.record_label(), "Start recording...");
         m.state = TrayState::Recording;
