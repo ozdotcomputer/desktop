@@ -7,3 +7,11 @@ crates/desktop/src/text_input.rs is adapted from GPUI's input example
 (https://github.com/zed-industries/gpui), Copyright Zed Industries, Inc.,
 licensed under the Apache License, Version 2.0
 (http://www.apache.org/licenses/LICENSE-2.0).
+
+The resize edges and window shadow in crates/desktop/src/titlebar.rs follow
+GPUI's window_shadow example (https://github.com/zed-industries/gpui),
+Copyright Zed Industries, Inc., licensed under the Apache License, Version 2.0.
+
+crates/desktop/assets/fonts bundles Bricolage Grotesque, Gabarito and
+JetBrains Mono, each under the SIL Open Font License, Version 1.1. Their
+copyright notices and licenses are in crates/desktop/assets/fonts/licenses.
