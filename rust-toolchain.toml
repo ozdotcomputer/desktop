@@ -1,0 +1,6 @@
+# GPUI tracks the latest stable Rust. Pinned so new lints do not break CI
+# without a change here.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

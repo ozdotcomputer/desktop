@@ -1,0 +1,59 @@
+//! Oz Desktop without the UI: sign-in, pairing, the keychain, the config
+//! file and the heartbeat. The GPUI app in `crates/desktop` drives these.
+//!
+//! The flow, in order:
+//!
+//! 1. [`oauth::sign_in`]: OAuth 2.1 authorization code with PKCE against the
+//!    gateway, as a public client, with the redirect caught on a loopback
+//!    listener. The only scope asked for is `device.pair`.
+//! 2. [`device::pair`]: mint a pairing code at the gateway with that token,
+//!    claim it at the runtime's `device_base_url`, keep the device token in the
+//!    OS keychain and drop the OAuth token.
+//! 3. [`heartbeat::beat`]: `PUT /v1/device/heartbeat` through `oz-sdk`. A 401
+//!    means the device was removed.
+
+pub mod config;
+pub mod device;
+pub mod heartbeat;
+pub mod http;
+pub mod oauth;
+pub mod pairing;
+pub mod pkce;
+pub mod secrets;
+
+/// This app's version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Sent on every request this crate makes. It names the app and nothing else.
+pub const USER_AGENT: &str = concat!("desktop/", env!("CARGO_PKG_VERSION"));
+
+/// The official Oz gateway, prefilled on the server step. Builders running
+/// their own set `OZ_DESKTOP_SERVER_URL` or type it on that step.
+pub const OFFICIAL_SERVER_URL: &str = "https://gateway.ozishome.com";
+
+/// Environment variable that overrides [`OFFICIAL_SERVER_URL`].
+pub const SERVER_URL_ENV: &str = "OZ_DESKTOP_SERVER_URL";
+
+/// The gateway URL to prefill: the environment override, else the official
+/// one.
+pub fn default_server_url() -> String {
+    std::env::var(SERVER_URL_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| OFFICIAL_SERVER_URL.to_owned())
+}
+
+/// This computer's host name, which the runtime uses as the device's
+/// identity. Falls back to `computer` when the OS gives none.
+pub fn hostname() -> String {
+    let name = gethostname::gethostname()
+        .to_string_lossy()
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        "computer".to_owned()
+    } else {
+        name
+    }
+}

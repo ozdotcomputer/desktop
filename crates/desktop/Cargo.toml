@@ -1,0 +1,36 @@
+[package]
+name = "desktop"
+description = "Oz Desktop: pairs this computer with an Oz runtime and lives in the tray."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "oz-desktop"
+path = "src/main.rs"
+
+[dependencies]
+desktop-core.workspace = true
+oz-sdk.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+open.workspace = true
+log.workspace = true
+env_logger.workspace = true
+unicode-segmentation = "1.12.0"
+
+# The tray. GPUI has none. On Linux, ksni speaks StatusNotifierItem over D-Bus
+# in pure Rust, with no GTK main loop to fight GPUI's. Its async-io feature
+# (not tokio) keeps zbus off tokio, so the blocking keychain calls work on any
+# thread. On macOS, tray-icon puts an NSStatusItem on the AppKit run loop that
+# GPUI already runs.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3.9", default-features = false, features = ["async-io"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = "0.28.0"
