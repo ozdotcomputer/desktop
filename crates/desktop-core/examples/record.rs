@@ -6,9 +6,14 @@
 //! ```
 //!
 //! The argument is the length in seconds (default 10). `--tone` records two
-//! test tones instead of real devices.
+//! test tones instead of real devices. `--server <runtime URL>` also uploads
+//! the pieces through `POST /v1/audio` as they finish, for example to the
+//! `mock_server` example, with the device token in `OZ_DEVICE_TOKEN`.
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use desktop_core::upload::{self, UploadEvent, UploadOptions};
 
 use desktop_core::capture::{self, Source, StreamKind, synthetic::Tone};
 use desktop_core::recorder::{Options, Recorder};
@@ -19,6 +24,14 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let tone = args.iter().any(|a| a == "--tone");
     let secs: u64 = args.iter().find_map(|a| a.parse().ok()).unwrap_or(10);
+    let server = args
+        .iter()
+        .position(|a| a == "--server")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
 
     let spool = Spool::default_location().expect("a data dir");
     let recovered = spool
@@ -44,7 +57,24 @@ fn main() {
             (k, s)
         })
         .collect();
-    let rec = match Recorder::start(&spool, sources, Options::default()) {
+    if let Some(url) = &server {
+        let token = std::env::var("OZ_DEVICE_TOKEN")
+            .unwrap_or_else(|_| "ozd_MOCKDEVICETOKENFORLOCALTESTSONLY".into());
+        let client = oz_sdk::Client::new(url, &token).expect("runtime URL");
+        rt.spawn(upload::run(
+            spool.clone(),
+            client,
+            wake.clone(),
+            events_tx,
+            UploadOptions::default(),
+        ));
+    }
+    let hook = wake.clone();
+    let opts = Options {
+        on_piece: Some(Arc::new(move |_| hook.notify_one())),
+        ..Options::default()
+    };
+    let rec = match Recorder::start(&spool, sources, opts) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
@@ -68,6 +98,31 @@ fn main() {
         );
     }
     let meta = rec.stop(EndReason::Stopped).expect("stop");
+    if server.is_some() {
+        rt.block_on(async {
+            let until = tokio::time::Instant::now() + Duration::from_secs(60);
+            while !spool.queue().expect("queue").is_empty() && tokio::time::Instant::now() < until {
+                match tokio::time::timeout(Duration::from_secs(1), events.recv()).await {
+                    Ok(Some(UploadEvent::Uploaded {
+                        key,
+                        chunk_id,
+                        duplicate,
+                    })) => {
+                        println!(
+                            "uploaded {key} as {chunk_id}{}",
+                            if duplicate { " (duplicate)" } else { "" }
+                        )
+                    }
+                    Ok(Some(other)) => println!("upload: {other:?}"),
+                    _ => {}
+                }
+            }
+        });
+        println!(
+            "{} piece(s) still waiting",
+            spool.queue().expect("queue").len()
+        );
+    }
     let session = spool.session(&meta.id).expect("session");
     let mut pieces = session.pieces().expect("pieces");
     pieces.sort_by_key(|p| (p.meta.stream.clone(), p.meta.start_ms));

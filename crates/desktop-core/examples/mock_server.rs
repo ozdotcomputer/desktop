@@ -9,8 +9,17 @@
 //! ```
 //!
 //! Set `MOCK_PAIRING=hostname_taken` or `MOCK_PAIRING=expired` to see those
-//! errors, and `MOCK_HEARTBEAT=removed` to answer heartbeats with 401.
+//! errors, `MOCK_HEARTBEAT=removed` to answer heartbeats with 401, and
+//! `MOCK_AUDIO=removed` to answer audio uploads with 401.
+//!
+//! `POST /v1/audio` keeps each chunk in memory and dedupes on its content
+//! hash like the runtime. With `MOCK_AUDIO_DIR` set it also writes each chunk
+//! there as `batch/<stream>/<capture start>.opus` with its meta beside it.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -123,6 +132,100 @@ async fn main() {
         .mount(&server)
         .await;
 
+    let audio_mode = std::env::var("MOCK_AUDIO").unwrap_or_default();
+    let audio_dir = std::env::var_os("MOCK_AUDIO_DIR").map(std::path::PathBuf::from);
+    let chunks: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    Mock::given(method("POST"))
+        .and(path("/v1/audio"))
+        .respond_with(move |req: &Request| {
+            if audio_mode == "removed" {
+                return problem(401, "unauthorized", "Unauthorized");
+            }
+            let Some((audio, meta)) = audio_parts(req) else {
+                return problem(400, "invalid_request", "Expected audio and meta parts");
+            };
+            let sha: String = Sha256::digest(&audio)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if meta["content_sha256"] != sha.as_str() {
+                return problem(
+                    400,
+                    "invalid_content_sha256",
+                    "content_sha256 does not match",
+                );
+            }
+            let mut chunks = chunks.lock().unwrap();
+            if let Some(id) = chunks.get(&sha) {
+                return ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"chunk_id": id, "duplicate": true}));
+            }
+            let id = format!("mock-chunk-{}", chunks.len() + 1);
+            chunks.insert(sha, id.clone());
+            let stream = meta["stream"].as_str().unwrap_or("primary").to_owned();
+            let at = meta["capture_start"]["at"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned();
+            println!(
+                "/v1/audio {id}: {stream} at {at}, {} ms, {} bytes",
+                meta["duration_ms"],
+                audio.len()
+            );
+            if let Some(dir) = &audio_dir {
+                let dir = dir.join("batch").join(&stream);
+                let name = at.replace(':', "-");
+                let saved = std::fs::create_dir_all(&dir)
+                    .and_then(|()| std::fs::write(dir.join(format!("{name}.opus")), &audio))
+                    .and_then(|()| {
+                        std::fs::write(dir.join(format!("{name}.json")), meta.to_string())
+                    });
+                if let Err(e) = saved {
+                    eprintln!("could not save {id}: {e}");
+                }
+            }
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({"chunk_id": id, "duplicate": false}))
+        })
+        .mount(&server)
+        .await;
+
     println!("mock gateway and runtime at {base}");
     std::future::pending::<()>().await;
+}
+
+fn problem(status: u16, code: &str, title: &str) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+        "code": code, "status": status, "title": title,
+    }))
+}
+
+/// The `audio` bytes and the `meta` JSON of a multipart upload.
+fn audio_parts(req: &Request) -> Option<(Vec<u8>, serde_json::Value)> {
+    let ct = req.headers.get("content-type")?.to_str().ok()?;
+    let boundary = format!("--{}", ct.split("boundary=").nth(1)?.trim_matches('"'));
+    let body = &req.body[..];
+    let (mut audio, mut meta) = (None, None);
+    let mut rest = body;
+    while let Some(start) = find(rest, boundary.as_bytes()) {
+        rest = &rest[start + boundary.len()..];
+        let Some(head_end) = find(rest, b"\r\n\r\n") else {
+            break;
+        };
+        let head = String::from_utf8_lossy(&rest[..head_end]).to_string();
+        let content = &rest[head_end + 4..];
+        let end = find(content, format!("\r\n{boundary}").as_bytes())?;
+        let content = &content[..end];
+        if head.contains("name=\"audio\"") {
+            audio = Some(content.to_vec());
+        } else if head.contains("name=\"meta\"") {
+            meta = serde_json::from_slice(content).ok();
+        }
+        rest = &rest[head_end + 4 + end..];
+    }
+    Some((audio?, meta?))
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
