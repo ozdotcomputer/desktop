@@ -1,12 +1,18 @@
-//! The batch path: pending pieces go to `POST /v1/audio` through `oz-sdk`,
-//! oldest first, from the on-disk queue in the spool.
+//! The batch path: pending pieces go to `POST /v1/audio`, oldest first, from
+//! the on-disk queue in the spool.
+//!
+//! The request is built here rather than with `oz-sdk`'s `upload_audio`,
+//! because its meta has no `session` yet. `session` (sdk-effect 1.1) puts a
+//! chunk in the same recording session as the streamed audio. A runtime
+//! from before 1.1 refuses the unknown field; the uploader then sends
+//! without it. Move back to `oz-sdk` once sdk-rust has the field.
 //!
 //! The queue is the spool's files, so it survives restarts and offline days.
 //! A piece is marked accepted only after the runtime acks it, and its audio
 //! is removed 48 hours later. A piece the runtime never accepted stays.
 //!
 //! Retries are safe: the runtime dedupes `/v1/audio` on the chunk's content
-//! hash (`content_sha256`, filled by `oz-sdk`), and a pending piece's bytes
+//! hash (`content_sha256`), and a pending piece's bytes
 //! never change, so a repeat comes back `duplicate: true`. The wire has no
 //! separate `Idempotency-Key` header today; the content hash is that key.
 
@@ -14,7 +20,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use oz_sdk::{Audio, AudioMeta, CaptureStart, Client};
+use oz_sdk::{AudioMeta, AudioUploaded, CaptureStart};
+use reqwest::multipart::{Form, Part};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc};
 
 use crate::spool::{Piece, RETENTION, Spool};
@@ -64,7 +73,130 @@ impl Default for UploadOptions {
     }
 }
 
-/// The `meta` part for a piece.
+/// The paired runtime the queue goes to.
+#[derive(Clone)]
+pub struct Target {
+    pub http: reqwest::Client,
+    pub base_url: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The recording session a chunk belongs to (sdk-effect 1.1 `AudioSession`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AudioSession {
+    pub id: String,
+    /// RFC 3339.
+    pub started_at: String,
+}
+
+/// `/v1/audio` meta with the 1.1 `session` field.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChunkMeta {
+    #[serde(flatten)]
+    pub audio: AudioMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<AudioSession>,
+}
+
+/// Why a post failed.
+#[derive(Debug)]
+pub struct PostError {
+    /// The HTTP status, or `None` when no answer came.
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+/// Sends one chunk to `POST /v1/audio`. Fills `content_sha256`.
+pub async fn post_chunk(
+    target: &Target,
+    audio: Vec<u8>,
+    mut meta: ChunkMeta,
+) -> Result<AudioUploaded, PostError> {
+    let transport = |e: reqwest::Error| PostError {
+        status: None,
+        message: e.without_url().to_string(),
+    };
+    meta.audio.content_sha256 = Sha256::digest(&audio)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let meta_json = serde_json::to_vec(&meta).map_err(|e| PostError {
+        status: None,
+        message: e.to_string(),
+    })?;
+    let form = Form::new()
+        .part(
+            "audio",
+            Part::bytes(audio)
+                .file_name("audio.opus")
+                .mime_str("audio/opus")
+                .map_err(transport)?,
+        )
+        // application/json makes the runtime read meta as a field, not a file.
+        .part(
+            "meta",
+            Part::bytes(meta_json)
+                .mime_str("application/json")
+                .map_err(transport)?,
+        );
+    let res = target
+        .http
+        .post(format!(
+            "{}/v1/audio",
+            target.base_url.trim_end_matches('/')
+        ))
+        .bearer_auth(&target.token)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, application/problem+json",
+        )
+        .multipart(form)
+        .send()
+        .await
+        .map_err(transport)?;
+    let status = res.status();
+    let body = res.bytes().await.map_err(transport)?;
+    if !status.is_success() {
+        let detail = String::from_utf8_lossy(&body[..body.len().min(500)]).into_owned();
+        return Err(PostError {
+            status: Some(status.as_u16()),
+            message: format!("POST /v1/audio: HTTP {}: {detail}", status.as_u16()),
+        });
+    }
+    let ack: AudioUploaded = serde_json::from_slice(&body).map_err(|e| PostError {
+        status: Some(status.as_u16()),
+        message: format!("POST /v1/audio: bad ack: {e}"),
+    })?;
+    if ack.chunk_id.is_empty() {
+        return Err(PostError {
+            status: Some(status.as_u16()),
+            message: "POST /v1/audio: ack has no chunk_id".into(),
+        });
+    }
+    Ok(ack)
+}
+
+/// The `meta` part for a piece, with its session.
+pub fn chunk_meta_for(piece: &Piece) -> ChunkMeta {
+    ChunkMeta {
+        audio: meta_for(piece),
+        session: Some(AudioSession {
+            id: piece.session.id.clone(),
+            started_at: piece.session.started_at.clone(),
+        }),
+    }
+}
+
+/// The `meta` fields `oz-sdk` knows, for a piece.
 pub fn meta_for(piece: &Piece) -> AudioMeta {
     let mut meta = AudioMeta::new(
         CaptureStart::instant(
@@ -88,10 +220,18 @@ enum Sent {
     Stop(UploadEvent),
 }
 
+/// Whether the runtime takes `session` on `/v1/audio`; learned per run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sessions {
+    Send,
+    Refused,
+}
+
 async fn send_one(
-    client: &Client,
+    target: &Target,
     piece: &mut Piece,
     events: &mpsc::UnboundedSender<UploadEvent>,
+    sessions: &mut Sessions,
 ) -> Sent {
     let audio = {
         let p = piece.clone();
@@ -101,10 +241,23 @@ async fn send_one(
             Err(e) => return Sent::Retry(e.to_string()),
         }
     };
-    match client
-        .upload_audio(Audio::opus(audio), meta_for(piece))
-        .await
+    let mut meta = chunk_meta_for(piece);
+    if *sessions == Sessions::Refused {
+        meta.session = None;
+    }
+    let mut result = post_chunk(target, audio.clone(), meta.clone()).await;
+    if let Err(e) = &result
+        && e.status == Some(400)
+        && meta.session.is_some()
+        && e.message.contains("session")
     {
+        // A runtime from before sdk-effect 1.1: send what it knows.
+        log::info!("the runtime does not take a session on /v1/audio; sending without");
+        *sessions = Sessions::Refused;
+        meta.session = None;
+        result = post_chunk(target, audio, meta).await;
+    }
+    match result {
         Ok(ack) => {
             if let Err(e) =
                 piece.mark_accepted(Some(ack.chunk_id.clone()), unix_ms(SystemTime::now()))
@@ -122,14 +275,12 @@ async fn send_one(
             });
             Sent::Ok
         }
-        Err(e) => match e.api() {
-            Some(api) if api.status == 401 => Sent::Stop(UploadEvent::Unauthorized),
-            Some(api) if api.is_upgrade_required() => Sent::Stop(UploadEvent::UpgradeRequired),
-            Some(api) if api.status == 408 || api.status == 429 || api.status >= 500 => {
-                Sent::Retry(e.to_string())
-            }
-            Some(_) => Sent::Rejected(e.to_string()),
-            None => Sent::Retry(e.to_string()),
+        Err(e) => match e.status {
+            Some(401) => Sent::Stop(UploadEvent::Unauthorized),
+            Some(426) => Sent::Stop(UploadEvent::UpgradeRequired),
+            Some(408 | 429) | None => Sent::Retry(e.message),
+            Some(s) if s >= 500 => Sent::Retry(e.message),
+            Some(_) => Sent::Rejected(e.message),
         },
     }
 }
@@ -138,13 +289,14 @@ async fn send_one(
 /// piece joins the queue. Runs on tokio.
 pub async fn run(
     spool: Spool,
-    client: Client,
+    target: Target,
     wake: Arc<Notify>,
     events: mpsc::UnboundedSender<UploadEvent>,
     opts: UploadOptions,
 ) -> UploadEvent {
     let mut backoff = opts.retry_min;
     let mut refused: HashMap<String, Instant> = HashMap::new();
+    let mut sessions = Sessions::Send;
     loop {
         let s = spool.clone();
         let keep = opts.retention;
@@ -174,7 +326,7 @@ pub async fn run(
             .filter(|p| !refused.contains_key(&p.key()))
             .collect();
         for mut piece in queue {
-            match send_one(&client, &mut piece, &events).await {
+            match send_one(&target, &mut piece, &events, &mut sessions).await {
                 Sent::Ok => {
                     sent_any = true;
                     backoff = opts.retry_min;

@@ -20,8 +20,9 @@ disk, and sends them to Oz. Meeting notes come in a later version.
   that session, and device heartbeats, all to the runtime you paired with.
   Heartbeats from this version carry no fields. To pair, it also sends sign-in
   requests, this computer's name and its host name to the Oz server you enter.
-  Requests the app makes itself carry the `User-Agent` `desktop/<version>`;
-  requests through sdk-rust (heartbeats) carry `sdk-rust/<version>`. No
+  Requests the app makes itself (sign-in, pairing, audio uploads) carry the
+  `User-Agent` `desktop/<version>`; requests through sdk-rust (heartbeats)
+  carry `sdk-rust/<version>`. No
   device, OS or host details go in that header.
 - What it never sends: no telemetry, no analytics, nothing to third parties,
   nothing to Oz except the sign-in and pairing above and the runtime you
@@ -138,8 +139,10 @@ OZ_DESKTOP_DATA_DIR=/tmp/oz-desktop-dev cargo run -p desktop-core --example reco
 ## Upload
 
 - Each stream is cut into chunks of about 60 seconds, and always on stop.
-  Each chunk goes to `POST /v1/audio` through sdk-rust with its `stream`
-  label, `capture_start` and length, oldest first.
+  Each chunk goes to `POST /v1/audio` with its `stream` label,
+  `capture_start`, length and the recording's `session` (id and start),
+  oldest first. A runtime from before `session` existed refuses the field;
+  the app then sends chunks without it.
 - The queue is the chunk files on disk, so it survives restarts and offline
   time. A chunk is marked sent only after the runtime acks it. Sent chunks
   stay 48 hours, then are removed; unsent chunks are never removed.

@@ -52,8 +52,12 @@ fn opts() -> UploadOptions {
     }
 }
 
-fn client(server: &MockServer) -> oz_sdk::Client {
-    oz_sdk::Client::new(&server.uri(), DEVICE_TOKEN).unwrap()
+fn client(server: &MockServer) -> upload::Target {
+    upload::Target {
+        http: desktop_core::http::client(),
+        base_url: server.uri(),
+        token: DEVICE_TOKEN.into(),
+    }
 }
 
 async fn next(rx: &mut mpsc::UnboundedReceiver<UploadEvent>) -> UploadEvent {
@@ -137,6 +141,8 @@ async fn uploads_the_queue_oldest_first_with_capture_fields() {
     assert_eq!(seen[1]["duration_ms"], 500);
     assert_eq!(seen[0]["clock_synced"], true);
     assert_eq!(seen[0]["device_ref"], "s1/mic/0");
+    assert_eq!(seen[2]["session"]["id"], "s1");
+    assert_eq!(seen[2]["session"]["started_at"], "2026-12-08T12:15:00.000Z");
 
     assert!(spool.queue().unwrap().is_empty());
     let accepted = spool.pieces_in(PieceState::Accepted).unwrap();
@@ -264,4 +270,45 @@ async fn a_refused_piece_stays_and_does_not_block_the_rest() {
     let queue = spool.queue().unwrap();
     assert_eq!(queue.len(), 1);
     assert!(queue[0].audio_path().exists());
+}
+
+#[tokio::test]
+async fn a_runtime_without_sessions_gets_chunks_without_one() {
+    let runtime = MockServer::start().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/audio"))
+        .respond_with(move |req: &Request| {
+            let meta = meta_of(req);
+            log.lock().unwrap().push(meta.get("session").is_some());
+            if meta.get("session").is_some() {
+                // What a runtime before sdk-effect 1.1 says about an unknown field.
+                return ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "code": "invalid_request", "status": 400, "title": "Bad request",
+                    "detail": "meta: unexpected property \"session\"",
+                }));
+            }
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({"chunk_id": "c", "duplicate": false}))
+        })
+        .mount(&runtime)
+        .await;
+    let spool = spool("no-sessions");
+    let s = spool.create_session("s1", 0, None).unwrap();
+    piece(&s, "mic", 0, 10);
+    piece(&s, "mic", 200, 10);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(upload::run(
+        spool.clone(),
+        client(&runtime),
+        Arc::new(Notify::new()),
+        tx,
+        opts(),
+    ));
+    assert!(matches!(next(&mut rx).await, UploadEvent::Uploaded { .. }));
+    assert!(matches!(next(&mut rx).await, UploadEvent::Uploaded { .. }));
+    task.abort();
+    // One refusal, then it stops sending the field.
+    assert_eq!(*seen.lock().unwrap(), [true, false, false]);
 }

@@ -315,7 +315,14 @@ impl OzApp {
         self.link = Link::Checking;
         match paired.client() {
             Ok(client) => {
-                self.start_uploader(client.clone(), cx);
+                self.start_uploader(
+                    desktop_core::upload::Target {
+                        http: self.services.http.clone(),
+                        base_url: paired.device.device_base_url.clone(),
+                        token: paired.token.clone(),
+                    },
+                    cx,
+                );
                 self.start_heartbeat(client, cx);
             }
             Err(e) => self.link = Link::Offline(e.to_string()),

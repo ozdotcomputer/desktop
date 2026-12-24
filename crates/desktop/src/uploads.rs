@@ -18,13 +18,13 @@ pub fn queue_line(waiting: usize) -> String {
 }
 
 impl OzApp {
-    /// Starts sending the spool's queue with this device's client.
-    pub(crate) fn start_uploader(&mut self, client: oz_sdk::Client, cx: &mut Context<Self>) {
+    /// Starts sending the spool's queue to the paired runtime.
+    pub(crate) fn start_uploader(&mut self, target: upload::Target, cx: &mut Context<Self>) {
         self.stop_uploader();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let job = self.services.rt.spawn(upload::run(
             self.services.spool.clone(),
-            client,
+            target,
             self.upload_wake.clone(),
             tx,
             UploadOptions::default(),

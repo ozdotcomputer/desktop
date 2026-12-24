@@ -60,7 +60,11 @@ fn main() {
     if let Some(url) = &server {
         let token = std::env::var("OZ_DEVICE_TOKEN")
             .unwrap_or_else(|_| "ozd_MOCKDEVICETOKENFORLOCALTESTSONLY".into());
-        let client = oz_sdk::Client::new(url, &token).expect("runtime URL");
+        let client = upload::Target {
+            http: desktop_core::http::client(),
+            base_url: url.clone(),
+            token,
+        };
         rt.spawn(upload::run(
             spool.clone(),
             client,
