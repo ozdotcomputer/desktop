@@ -9,6 +9,8 @@ use crate::app::{Link, OzApp, Page, Phase};
 use crate::recording::RecordError;
 use crate::text_input::TextInput;
 use crate::theme;
+use desktop_core::capture::StreamKind;
+use desktop_core::stream::DraftLine;
 
 pub struct MainView {
     app: Entity<OzApp>,
@@ -107,6 +109,62 @@ fn meter(label: &str, level: f32) -> Div {
                         .bg(rgb(theme::ACCENT)),
                 ),
         )
+}
+
+/// Lines of the live transcript shown at once, newest last.
+const TRANSCRIPT_SHOWN: usize = 12;
+
+/// The live transcript from the stream drafts. Mic lines are the member,
+/// system lines are the other side of the call.
+fn transcript(lines: &[DraftLine], note: Option<&String>) -> Div {
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .p(px(12.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .bg(rgb(theme::FIELD))
+        .text_size(px(14.))
+        .child(
+            div()
+                .text_color(rgb(theme::MUTED))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Live transcript (a draft; Oz keeps its own)"),
+        );
+    if lines.is_empty() && note.is_none() {
+        list = list.child(para("Waiting for the first words."));
+    }
+    let skip = lines.len().saturating_sub(TRANSCRIPT_SHOWN);
+    for l in &lines[skip..] {
+        let who = match l.kind {
+            StreamKind::Mic => "You",
+            StreamKind::System => "Call",
+        };
+        list = list.child(
+            div()
+                .flex()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w(px(40.))
+                        .flex_none()
+                        .text_color(rgb(theme::MUTED))
+                        .child(who),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(if l.is_final {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        }))
+                        .child(SharedString::from(l.text.clone())),
+                ),
+        );
+    }
+    list.children(note.map(|n| para(n)))
 }
 
 /// Why recording did not start, with a way to the system setting.
@@ -418,6 +476,7 @@ impl MainView {
                         |this, _, _, cx| this.app.update(cx, |app, cx| app.toggle_recording(cx)),
                     ))),
             )
+            .child(transcript(&rec.transcript, rec.stream_note.as_ref()))
             .into_any_element()
     }
 
