@@ -85,8 +85,9 @@ The app lives in the menu bar.
 cargo run -p desktop
 ```
 
-No official server address is built in yet. Type your gateway URL on the
-server step, or prefill it:
+The server step is prefilled with the official Oz gateway,
+`https://gateway.ozishome.com`. To use your own gateway, type it on that step
+or prefill it:
 
 ```sh
 OZ_DESKTOP_SERVER_URL=https://gateway.example.test cargo run -p desktop

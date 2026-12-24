@@ -27,15 +27,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Sent on every request this crate makes. It names the app and nothing else.
 pub const USER_AGENT: &str = concat!("desktop/", env!("CARGO_PKG_VERSION"));
 
-/// The official gateway URL, prefilled on the server step. Left empty until
-/// the owners publish one; set `OZ_DESKTOP_SERVER_URL` to prefill your own.
-pub const OFFICIAL_SERVER_URL: &str = "";
+/// The official Oz gateway, prefilled on the server step. Builders running
+/// their own set `OZ_DESKTOP_SERVER_URL` or type it on that step.
+pub const OFFICIAL_SERVER_URL: &str = "https://gateway.ozishome.com";
 
 /// Environment variable that overrides [`OFFICIAL_SERVER_URL`].
 pub const SERVER_URL_ENV: &str = "OZ_DESKTOP_SERVER_URL";
 
 /// The gateway URL to prefill: the environment override, else the official
-/// one. Empty when neither is set.
+/// one.
 pub fn default_server_url() -> String {
     std::env::var(SERVER_URL_ENV)
         .ok()
