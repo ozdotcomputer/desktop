@@ -11,15 +11,25 @@
 //!    OS keychain and drop the OAuth token.
 //! 3. [`heartbeat::beat`]: `PUT /v1/device/heartbeat` through `oz-sdk`. A 401
 //!    means the device was removed.
+//!
+//! Recording: [`recorder::Recorder`] captures the `mic` and `system` streams
+//! ([`capture`]) as 16 kHz mono Ogg Opus ([`audio`]) into the on-disk
+//! [`spool`].
 
+pub mod audio;
+pub mod capture;
 pub mod config;
 pub mod device;
+pub mod disk;
 pub mod heartbeat;
 pub mod http;
 pub mod oauth;
 pub mod pairing;
 pub mod pkce;
+pub mod recorder;
 pub mod secrets;
+pub mod spool;
+pub mod time;
 
 /// This app's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
