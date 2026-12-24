@@ -107,8 +107,10 @@ OZ_DESKTOP_SERVER_URL=http://127.0.0.1:<port> \
   OZ_DESKTOP_CONFIG_DIR=/tmp/oz-desktop-dev cargo run -p desktop
 ```
 
-The mock approves sign-in at once and accepts audio uploads; set
-`MOCK_AUDIO_DIR` to keep what it receives. `OZ_DESKTOP_CONFIG_DIR` keeps a dev run
+The mock approves sign-in at once and accepts audio uploads and stream
+sockets; set `MOCK_AUDIO_DIR` to keep what it receives. The top of
+`crates/desktop-core/examples/mock_server.rs` lists switches for failures,
+such as `MOCK_STREAM=off` or dropping a socket mid-recording. `OZ_DESKTOP_CONFIG_DIR` keeps a dev run
 away from your real settings file, and `OZ_DESKTOP_DATA_DIR` away from your
 real recordings. The device token still goes to the system
 keychain; "Unpair this computer" in Settings removes it.
@@ -118,6 +120,9 @@ To try capture alone, without the app or a server:
 ```sh
 OZ_DESKTOP_DATA_DIR=/tmp/oz-desktop-dev cargo run -p desktop-core --example record -- 30
 ```
+
+Add `--server http://127.0.0.1:<port>` to upload to the mock, and `--stream`
+to stream as well.
 
 ## Recording
 
@@ -152,6 +157,27 @@ OZ_DESKTOP_DATA_DIR=/tmp/oz-desktop-dev cargo run -p desktop-core --example reco
 - 401 means the computer was removed in Oz: recording stops, the queue stays,
   and the app asks you to sign in again.
 - The tray shows the queue ("3 chunks waiting").
+
+## Streaming
+
+While recording, each stream also has its own WebSocket to
+`/v1/audio/stream` with the device token, carrying the same Ogg Opus pages
+the app writes to disk. The runtime acks what it stored and may send draft
+lines, shown as a live transcript in the recording view ("You" for the mic,
+"Call" for system audio). Drafts are for display; Oz keeps its own
+transcript.
+
+- Audio stays on disk until the runtime acks it, then counts as sent.
+- If a socket drops, the app reconnects with backoff. The new socket's
+  `stored_through` says how far the runtime got; anything after that, and
+  the audio recorded while no socket was up, goes through `POST /v1/audio`
+  with the same session. Each stretch is stored once.
+- If no socket is back within 30 seconds, the unacked audio goes through
+  `POST /v1/audio` anyway.
+- If the runtime has no stream endpoint, or refuses the stream, the rest of
+  that recording uploads in chunks only. 401 stops recording as for uploads.
+- The stream client lives in `desktop-core` for now; it moves to `sdk-rust`
+  once the stream contract is public (sdk-effect 1.1).
 
 ### Linux build packages
 

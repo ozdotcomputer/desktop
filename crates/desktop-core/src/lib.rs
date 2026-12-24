@@ -29,6 +29,7 @@ pub mod pkce;
 pub mod recorder;
 pub mod secrets;
 pub mod spool;
+pub mod stream;
 pub mod time;
 pub mod upload;
 

@@ -6,18 +6,46 @@ use std::time::{Duration, SystemTime};
 use desktop_core::capture::{self, CaptureError, Source, StreamKind};
 use desktop_core::recorder::{Options, Recorder, StartError, Status};
 use desktop_core::spool::{EndReason, PieceState, SessionMeta, Spool};
+use desktop_core::stream::{self, DraftLine, StreamEvent};
 use desktop_core::time::unix_ms;
-use gpui::Context;
+use gpui::{Context, Task};
 
 use crate::app::OzApp;
 
 /// How often the window and tray refresh while recording.
 const TICK: Duration = Duration::from_millis(100);
 
+/// Draft lines kept on screen.
+const TRANSCRIPT_LINES: usize = 200;
+
 /// A recording in progress.
 pub struct Recording {
     recorder: Option<Recorder>,
     pub status: Status,
+    /// Draft lines from the stream sockets, oldest first. Display only.
+    pub transcript: Vec<DraftLine>,
+    /// Why there is no live transcript, when there is none.
+    pub stream_note: Option<String>,
+    _stream_events: Option<Task<()>>,
+}
+
+/// Adds a draft line. It replaces the same stream's interim lines over the
+/// same time, and a final line for exactly the same span; other lines stay.
+pub fn add_draft(lines: &mut Vec<DraftLine>, d: DraftLine) {
+    let overlaps = |l: &DraftLine| l.start_ms < d.end_ms && d.start_ms < l.end_ms;
+    lines.retain(|l| {
+        l.kind != d.kind
+            || if l.is_final {
+                (l.start_ms, l.end_ms) != (d.start_ms, d.end_ms)
+            } else {
+                !overlaps(l)
+            }
+    });
+    let at = lines.partition_point(|l| l.start_ms <= d.start_ms);
+    lines.insert(at, d);
+    if lines.len() > TRANSCRIPT_LINES {
+        lines.drain(..lines.len() - TRANSCRIPT_LINES);
+    }
 }
 
 impl Recording {
@@ -148,16 +176,46 @@ impl OzApp {
             .into_iter()
             .map(|k| (k, capture::platform_source(k)))
             .collect();
+        let kinds: &[StreamKind] = if self.target.is_some() {
+            &StreamKind::ALL
+        } else {
+            &[]
+        };
+        let (taps, ends) = stream::taps(kinds);
         let opts = Options {
             on_piece: Some(self.piece_done_hook()),
+            taps,
             ..Options::default()
         };
         match Recorder::start(&spool, sources, opts) {
             Ok(recorder) => {
                 self.record_error = None;
+                let stream_events = self.target.clone().map(|t| {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    // The sockets end on their own once the recorder stops.
+                    drop(ends.spawn(
+                        &self.services.rt,
+                        &recorder,
+                        &t.base_url,
+                        &t.token,
+                        &spool,
+                        &self.upload_wake,
+                        &tx,
+                    ));
+                    cx.spawn(async move |this, cx| {
+                        while let Some(event) = rx.recv().await {
+                            if this.update(cx, |app, cx| app.on_stream(event, cx)).is_err() {
+                                return;
+                            }
+                        }
+                    })
+                });
                 self.recording = Some(Recording {
                     status: recorder.status(),
                     recorder: Some(recorder),
+                    transcript: Vec::new(),
+                    stream_note: None,
+                    _stream_events: stream_events,
                 });
                 self.start_ticker(cx);
             }
@@ -173,6 +231,44 @@ impl OzApp {
         }
         self.refresh_sessions();
         self.changed(cx);
+    }
+
+    fn on_stream(&mut self, event: StreamEvent, cx: &mut Context<Self>) {
+        if matches!(event, StreamEvent::Unauthorized) {
+            // Same as a 401 on upload: stop, keep the audio, sign in again.
+            self.stop_recording(EndReason::SignedOut, cx);
+            self.device_removed();
+            return self.changed(cx);
+        }
+        let Some(rec) = self.recording.as_mut() else {
+            return;
+        };
+        match event {
+            StreamEvent::Ready { drafts, .. } => {
+                rec.stream_note = (!drafts)
+                    .then(|| "Oz is not sending a live transcript for this runtime.".to_owned());
+            }
+            StreamEvent::Draft(d) => {
+                rec.stream_note = None;
+                add_draft(&mut rec.transcript, d);
+            }
+            StreamEvent::DraftsUnavailable { reason, .. } => {
+                rec.stream_note = Some(format!("No live transcript: {reason}"));
+            }
+            StreamEvent::Stored { .. } => return,
+            StreamEvent::Disconnected { .. } => {
+                rec.stream_note = Some(
+                    "Live transcript paused while Oz reconnects. Audio is saved on this computer."
+                        .to_owned(),
+                );
+            }
+            StreamEvent::Batch { .. } => {
+                rec.stream_note =
+                    Some("No live transcript. The audio uploads in chunks instead.".to_owned());
+            }
+            StreamEvent::Unauthorized => {}
+        }
+        cx.notify();
     }
 
     pub fn stop_recording(&mut self, reason: EndReason, cx: &mut Context<Self>) {
@@ -237,5 +333,39 @@ impl OzApp {
         let live = self.recording.as_ref().map(|r| r.status.session_id.clone());
         self.sessions = session_rows(&self.services.spool, live.as_deref());
         self.waiting = self.services.spool.queue().map(|q| q.len()).unwrap_or(0);
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    fn line(kind: StreamKind, start_ms: i64, text: &str, is_final: bool) -> DraftLine {
+        DraftLine {
+            kind,
+            start_ms,
+            end_ms: start_ms + 1000,
+            text: text.to_owned(),
+            is_final,
+        }
+    }
+
+    #[test]
+    fn interim_lines_are_replaced_per_stream() {
+        let mut lines = Vec::new();
+        add_draft(&mut lines, line(StreamKind::Mic, 0, "hel", false));
+        add_draft(&mut lines, line(StreamKind::System, 500, "hi there", false));
+        add_draft(&mut lines, line(StreamKind::Mic, 0, "hello", true));
+        add_draft(&mut lines, line(StreamKind::Mic, 1000, "how", false));
+        add_draft(
+            &mut lines,
+            line(StreamKind::Mic, 1000, "how are you", false),
+        );
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["hello", "hi there", "how are you"]);
+        // A repeated final line for the same span replaces the earlier one.
+        add_draft(&mut lines, line(StreamKind::Mic, 0, "hello!", true));
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["hello!", "hi there", "how are you"]);
     }
 }

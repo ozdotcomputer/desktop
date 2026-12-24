@@ -83,6 +83,8 @@ pub struct OzApp {
     pub(crate) upload_wake: Arc<Notify>,
     pub(crate) uploader: Option<tokio::task::AbortHandle>,
     pub(crate) upload_events: Option<Task<()>>,
+    /// Where audio goes while paired: the uploader and each recording's sockets.
+    pub(crate) target: Option<desktop_core::upload::Target>,
 }
 
 /// What the app found on start.
@@ -123,6 +125,7 @@ impl OzApp {
             upload_wake: Arc::new(Notify::new()),
             uploader: None,
             upload_events: None,
+            target: None,
         };
         app.refresh_sessions();
         if let Some(paired) = startup.paired {
@@ -315,14 +318,13 @@ impl OzApp {
         self.link = Link::Checking;
         match paired.client() {
             Ok(client) => {
-                self.start_uploader(
-                    desktop_core::upload::Target {
-                        http: self.services.http.clone(),
-                        base_url: paired.device.device_base_url.clone(),
-                        token: paired.token.clone(),
-                    },
-                    cx,
-                );
+                let target = desktop_core::upload::Target {
+                    http: self.services.http.clone(),
+                    base_url: paired.device.device_base_url.clone(),
+                    token: paired.token.clone(),
+                };
+                self.target = Some(target.clone());
+                self.start_uploader(target, cx);
                 self.start_heartbeat(client, cx);
             }
             Err(e) => self.link = Link::Offline(e.to_string()),
@@ -417,6 +419,7 @@ impl OzApp {
         }
         self.consent = false;
         self.stop_uploader();
+        self.target = None;
         self.device = None;
         self.link = Link::Checking;
         // Done in place, not in the background, so a quick re-pair cannot
