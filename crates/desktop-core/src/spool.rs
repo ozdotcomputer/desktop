@@ -188,7 +188,8 @@ impl Spool {
         Ok(SessionDir { dir, meta })
     }
 
-    /// Every piece in `state`, oldest session first, then by start time.
+    /// Every piece in `state`, oldest session first, then by start time and
+    /// stream, so equal starts come out in the same order on every platform.
     pub fn pieces_in(&self, state: PieceState) -> io::Result<Vec<Piece>> {
         let mut out = Vec::new();
         for s in self.sessions()? {
@@ -197,7 +198,9 @@ impl Spool {
                 .into_iter()
                 .filter(|p| p.meta.state == state)
                 .collect();
-            pieces.sort_by_key(|p| p.meta.start_ms);
+            pieces.sort_by(|a, b| {
+                (a.meta.start_ms, &a.meta.stream).cmp(&(b.meta.start_ms, &b.meta.stream))
+            });
             out.extend(pieces);
         }
         Ok(out)
