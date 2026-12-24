@@ -212,15 +212,16 @@ impl Spool {
     }
 
     /// Ends sessions a crash or quit left open, with what is on disk. Open
-    /// and streaming pieces become pending: a torn last page is cut off, and a
-    /// piece with no whole packet is removed, since it holds no audio.
+    /// and streaming pieces become pending, in every session, since no socket
+    /// is live at start: a torn last page is cut off, and a piece with no
+    /// whole packet is removed, since it holds no audio.
     pub fn recover(&self, now_ms: i64) -> io::Result<Recovered> {
         let mut report = Recovered::default();
         for mut s in self.sessions()? {
             let open = s.meta.ended_at_ms.is_none();
             let mut last_end = s.meta.started_at_ms;
             for mut p in s.pieces()? {
-                if matches!(p.meta.state, PieceState::Open | PieceState::Streaming) && open {
+                if matches!(p.meta.state, PieceState::Open | PieceState::Streaming) {
                     if p.reseal()? {
                         p.set_state(PieceState::Pending)?;
                     }

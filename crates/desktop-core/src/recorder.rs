@@ -53,12 +53,38 @@ pub type FreeSpace = Arc<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
 /// Called when a piece is done, with the piece.
 pub type OnPiece = Arc<dyn Fn(&Piece) + Send + Sync>;
 
+/// What a stream's worker tells its stream socket, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TapEvent {
+    /// A piece began. Packets follow only when `streamed`.
+    Opened {
+        start_ms: i64,
+        pre_skip: u16,
+        streamed: bool,
+    },
+    /// One 20 ms Opus packet of a streamed piece.
+    Packet(Vec<u8>),
+    /// The piece ended, as `Streaming` when streamed, else `Pending`.
+    Closed { start_ms: i64, streamed: bool },
+}
+
+/// Feeds one stream's packets to its socket. While `live` is false, new
+/// pieces go to the batch queue; while it is true, they are streamed and
+/// held for the socket's acks.
+#[derive(Clone)]
+pub struct Tap {
+    pub tx: tokio::sync::mpsc::UnboundedSender<TapEvent>,
+    pub live: Arc<AtomicBool>,
+}
+
 #[derive(Clone)]
 pub struct Options {
     pub piece_ms: i64,
     pub max_sleep: Duration,
     pub free_space: FreeSpace,
     pub on_piece: Option<OnPiece>,
+    /// Stream sockets, per stream. A stream without one is batch only.
+    pub taps: Vec<(StreamKind, Tap)>,
 }
 
 impl Default for Options {
@@ -68,6 +94,7 @@ impl Default for Options {
             max_sleep: MAX_SLEEP,
             free_space: Arc::new(|p: &Path| disk::free_bytes(p)),
             on_piece: None,
+            taps: Vec::new(),
         }
     }
 }
@@ -149,7 +176,7 @@ impl Shared {
 pub struct Recorder {
     shared: Arc<Shared>,
     session: SessionDir,
-    workers: Vec<(Sender<WorkerMsg>, JoinHandle<()>)>,
+    workers: Vec<(StreamKind, Sender<WorkerMsg>, JoinHandle<()>)>,
     monitor: Option<JoinHandle<()>>,
     done: bool,
 }
@@ -177,7 +204,7 @@ impl Recorder {
     pub fn start(
         spool: &Spool,
         sources: Vec<(StreamKind, Box<dyn Source>)>,
-        opts: Options,
+        mut opts: Options,
     ) -> Result<Recorder, StartError> {
         std::fs::create_dir_all(spool.root()).map_err(StartError::Io)?;
         let free = (opts.free_space)(spool.root()).map_err(StartError::Io)?;
@@ -207,12 +234,13 @@ impl Recorder {
         let mut started_sources = Vec::new();
         for (kind, source) in sources {
             let (tx, rx) = mpsc::channel();
-            let worker = Worker::new(kind, session.clone(), shared.clone(), opts.clone());
+            let tap = opts.taps.iter().find(|(k, _)| *k == kind).map(|(_, t)| t.clone());
+            let worker = Worker::new(kind, session.clone(), shared.clone(), opts.clone(), tap);
             let handle = std::thread::Builder::new()
                 .name(format!("oz-rec-{}", kind.label()))
                 .spawn(move || worker.run(rx))
                 .map_err(StartError::Io)?;
-            rec.workers.push((tx.clone(), handle));
+            rec.workers.push((kind, tx.clone(), handle));
             match source.start(FrameSink::new(tx)) {
                 Ok(running) => started_sources.push(running),
                 Err(error) => {
@@ -224,8 +252,9 @@ impl Recorder {
             }
         }
         *shared.captures.lock().unwrap_or_else(|e| e.into_inner()) = started_sources;
-        let txs: Vec<Sender<WorkerMsg>> = rec.workers.iter().map(|(t, _)| t.clone()).collect();
+        let txs: Vec<Sender<WorkerMsg>> = rec.workers.iter().map(|(_, t, _)| t.clone()).collect();
         let root = spool.root().to_path_buf();
+        opts.taps.clear();
         rec.monitor = Some(
             std::thread::Builder::new()
                 .name("oz-rec-monitor".into())
@@ -237,6 +266,15 @@ impl Recorder {
 
     pub fn session(&self) -> &SessionMeta {
         &self.session.meta
+    }
+
+    /// A handle that ends `kind`'s current piece, so a socket can start on a
+    /// piece edge.
+    pub fn cutter(&self, kind: StreamKind) -> Option<Cutter> {
+        self.workers
+            .iter()
+            .find(|(k, _, _)| *k == kind)
+            .map(|(_, tx, _)| Cutter(tx.clone()))
     }
 
     pub fn status(&self) -> Status {
@@ -282,7 +320,7 @@ impl Recorder {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        for (tx, handle) in self.workers.drain(..) {
+        for (_, tx, handle) in self.workers.drain(..) {
             let _ = tx.send(WorkerMsg::Stop);
             let _ = handle.join();
         }
@@ -303,6 +341,17 @@ impl Drop for Recorder {
                 log::error!("session {} not ended: {e}", self.session.meta.id);
             }
         }
+    }
+}
+
+/// Ends a stream's current piece.
+#[derive(Clone)]
+pub struct Cutter(Sender<WorkerMsg>);
+
+impl Cutter {
+    pub fn cut(&self) {
+        // A stopped worker has nothing to cut.
+        let _ = self.0.send(WorkerMsg::Cut { gap: false });
     }
 }
 
@@ -391,6 +440,9 @@ struct Worker {
     encoder: Encoder,
     resampler: Option<(u32, Resampler)>,
     current: Option<PieceWriter>,
+    /// The current piece goes to the stream socket.
+    streamed: bool,
+    tap: Option<Tap>,
     /// Where the next piece starts when it continues the last one.
     next_start: Option<i64>,
     paused: bool,
@@ -400,8 +452,13 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(kind: StreamKind, session: SessionDir, shared: Arc<Shared>, opts: Options) -> Worker {
+    fn new(kind: StreamKind, session: SessionDir, shared: Arc<Shared>, mut opts: Options, tap: Option<Tap>) -> Worker {
+        // Only the worker holds its tap, so the socket sees the channel close
+        // when the worker ends.
+        opts.taps.clear();
         Worker {
+            streamed: false,
+            tap,
             kind,
             session,
             shared,
@@ -507,14 +564,32 @@ impl Worker {
         }
     }
 
+    fn send_tap(&self, event: TapEvent) {
+        if let Some(t) = &self.tap {
+            // The socket task is gone once recording is over; audio is on disk.
+            let _ = t.tx.send(event);
+        }
+    }
+
     fn cut(&mut self, gap: bool) {
         if gap {
             self.encoder.clear_partial();
             self.next_start = None;
         }
         let Some(w) = self.current.take() else { return };
-        let end = w.piece().meta.start_ms + w.duration_ms();
-        match w.finish(PieceState::Pending) {
+        let start_ms = w.piece().meta.start_ms;
+        let end = start_ms + w.duration_ms();
+        let state = if self.streamed {
+            PieceState::Streaming
+        } else {
+            PieceState::Pending
+        };
+        let finished = w.finish(state);
+        self.send_tap(TapEvent::Closed {
+            start_ms,
+            streamed: self.streamed,
+        });
+        match finished {
             Ok(Some(piece)) => {
                 if let Some(cb) = &self.opts.on_piece {
                     cb(&piece);
