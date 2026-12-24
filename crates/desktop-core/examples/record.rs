@@ -8,7 +8,9 @@
 //! The argument is the length in seconds (default 10). `--tone` records two
 //! test tones instead of real devices. `--server <runtime URL>` also uploads
 //! the pieces through `POST /v1/audio` as they finish, for example to the
-//! `mock_server` example, with the device token in `OZ_DEVICE_TOKEN`.
+//! `mock_server` example, with the device token in `OZ_DEVICE_TOKEN`. Add
+//! `--stream` to send each stream over `/v1/audio/stream` as well, with
+//! `/v1/audio` for whatever the sockets did not store.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,11 +20,13 @@ use desktop_core::upload::{self, UploadEvent, UploadOptions};
 use desktop_core::capture::{self, Source, StreamKind, synthetic::Tone};
 use desktop_core::recorder::{Options, Recorder};
 use desktop_core::spool::{EndReason, Spool};
+use desktop_core::stream::{self, StreamEvent};
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let tone = args.iter().any(|a| a == "--tone");
+    let streaming = args.iter().any(|a| a == "--stream");
     let secs: u64 = args.iter().find_map(|a| a.parse().ok()).unwrap_or(10);
     let server = args
         .iter()
@@ -57,25 +61,31 @@ fn main() {
             (k, s)
         })
         .collect();
+    let token = std::env::var("OZ_DEVICE_TOKEN")
+        .unwrap_or_else(|_| "ozd_MOCKDEVICETOKENFORLOCALTESTSONLY".into());
     if let Some(url) = &server {
-        let token = std::env::var("OZ_DEVICE_TOKEN")
-            .unwrap_or_else(|_| "ozd_MOCKDEVICETOKENFORLOCALTESTSONLY".into());
         let client = upload::Target {
             http: desktop_core::http::client(),
             base_url: url.clone(),
-            token,
+            token: token.clone(),
         };
         rt.spawn(upload::run(
             spool.clone(),
             client,
             wake.clone(),
-            events_tx,
+            events_tx.clone(),
             UploadOptions::default(),
         ));
     }
     let hook = wake.clone();
+    let (taps, ends) = stream::taps(if streaming && server.is_some() {
+        &StreamKind::ALL
+    } else {
+        &[]
+    });
     let opts = Options {
         on_piece: Some(Arc::new(move |_| hook.notify_one())),
+        taps,
         ..Options::default()
     };
     let rec = match Recorder::start(&spool, sources, opts) {
@@ -86,6 +96,21 @@ fn main() {
         }
     };
     println!("session {} in {}", rec.session().id, spool.root().display());
+    let (stream_tx, mut stream_events) = tokio::sync::mpsc::unbounded_channel();
+    let sockets = match &server {
+        Some(url) => ends.spawn(rt.handle(), &rec, url, &token, &spool, &wake, &stream_tx),
+        None => Vec::new(),
+    };
+    drop(stream_tx);
+    rt.spawn(async move {
+        while let Some(e) = stream_events.recv().await {
+            match e {
+                StreamEvent::Draft(d) => println!("draft {}: {}", d.kind.label(), d.text),
+                StreamEvent::Stored { .. } => {}
+                other => println!("stream: {other:?}"),
+            }
+        }
+    });
     for _ in 0..secs {
         std::thread::sleep(Duration::from_secs(1));
         let st = rec.status();
@@ -102,6 +127,11 @@ fn main() {
         );
     }
     let meta = rec.stop(EndReason::Stopped).expect("stop");
+    rt.block_on(async {
+        for s in sockets {
+            let _ = s.await;
+        }
+    });
     if server.is_some() {
         rt.block_on(async {
             let until = tokio::time::Instant::now() + Duration::from_secs(60);
