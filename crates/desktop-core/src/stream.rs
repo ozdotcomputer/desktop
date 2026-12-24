@@ -29,10 +29,10 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use crate::audio::ogg::{self, OggOpusWriter};
 use crate::audio::FRAME_MS;
+use crate::audio::ogg::{self, OggOpusWriter};
 use crate::capture::StreamKind;
-use crate::recorder::{Cutter, TapEvent};
+use crate::recorder::{Cutter, Recorder, Tap, TapEvent};
 use crate::spool::{PieceState, SessionMeta, Spool};
 use crate::time::{parse_rfc3339, rfc3339, unix_ms};
 
@@ -57,7 +57,12 @@ pub struct StreamConfig {
 }
 
 impl StreamConfig {
-    pub fn new(base_url: &str, token: &str, kind: StreamKind, session: SessionMeta) -> StreamConfig {
+    pub fn new(
+        base_url: &str,
+        token: &str,
+        kind: StreamKind,
+        session: SessionMeta,
+    ) -> StreamConfig {
         StreamConfig {
             base_url: base_url.to_owned(),
             token: token.to_owned(),
@@ -70,6 +75,68 @@ impl StreamConfig {
             end_wait: Duration::from_secs(15),
             hold_for: Duration::from_secs(30),
         }
+    }
+}
+
+/// The socket ends of each stream's tap, until the recorder has started.
+pub struct TapEnds(
+    Vec<(
+        StreamKind,
+        mpsc::UnboundedReceiver<TapEvent>,
+        Arc<AtomicBool>,
+    )>,
+);
+
+/// Taps to put in `recorder::Options::taps`, and their ends for [`TapEnds::spawn`].
+pub fn taps(kinds: &[StreamKind]) -> (Vec<(StreamKind, Tap)>, TapEnds) {
+    let mut taps = Vec::new();
+    let mut ends = Vec::new();
+    for &kind in kinds {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let live = Arc::new(AtomicBool::new(false));
+        taps.push((
+            kind,
+            Tap {
+                tx,
+                live: live.clone(),
+            },
+        ));
+        ends.push((kind, rx, live));
+    }
+    (taps, TapEnds(ends))
+}
+
+impl TapEnds {
+    /// Starts one socket per stream of `rec` on `rt`. Each task ends after
+    /// the recording stops and its audio is settled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        self,
+        rt: &tokio::runtime::Handle,
+        rec: &Recorder,
+        base_url: &str,
+        token: &str,
+        spool: &Spool,
+        wake: &Arc<Notify>,
+        events: &mpsc::UnboundedSender<StreamEvent>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        self.0
+            .into_iter()
+            .filter_map(|(kind, rx, live)| {
+                let cutter = rec.cutter(kind)?;
+                let cfg = StreamConfig::new(base_url, token, kind, rec.session().clone());
+                let s = Streamer::new(
+                    cfg,
+                    spool.clone(),
+                    rx,
+                    live,
+                    cutter,
+                    wake.clone(),
+                    events.clone(),
+                );
+                Some(rt.spawn(s.run()))
+            })
+            .collect()
     }
 }
 
@@ -86,14 +153,29 @@ pub struct DraftLine {
 /// What a socket tells the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
-    Ready { kind: StreamKind, drafts: bool },
+    Ready {
+        kind: StreamKind,
+        drafts: bool,
+    },
     Draft(DraftLine),
-    DraftsUnavailable { kind: StreamKind, reason: String },
+    DraftsUnavailable {
+        kind: StreamKind,
+        reason: String,
+    },
     /// The runtime stored audio up to here, in ms from the session start.
-    Stored { kind: StreamKind, through_ms: i64 },
-    Disconnected { kind: StreamKind, reason: String },
+    Stored {
+        kind: StreamKind,
+        through_ms: i64,
+    },
+    Disconnected {
+        kind: StreamKind,
+        reason: String,
+    },
     /// The stream cannot be used; the rest of this session is batch only.
-    Batch { kind: StreamKind, reason: String },
+    Batch {
+        kind: StreamKind,
+        reason: String,
+    },
     /// The upgrade answered 401.
     Unauthorized,
 }
@@ -140,7 +222,13 @@ const FATAL_CODES: [&str; 5] = [
 ];
 
 enum Connected {
-    Socket(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>),
+    Socket(
+        Box<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+    ),
     Retry(String),
     Unavailable(String),
     Unauthorized,
@@ -237,7 +325,7 @@ impl Streamer {
             match self.connect().await {
                 Connected::Socket(ws) => {
                     backoff = self.cfg.retry_min;
-                    match self.session(ws).await {
+                    match self.session(*ws).await {
                         Ended::Done => return,
                         Ended::Gap => {}
                         Ended::Dropped(reason) => {
@@ -248,7 +336,10 @@ impl Streamer {
                     }
                 }
                 Connected::Retry(reason) => {
-                    log::info!("{} stream not connected, retrying in {backoff:?}: {reason}", kind.label());
+                    log::info!(
+                        "{} stream not connected, retrying in {backoff:?}: {reason}",
+                        kind.label()
+                    );
                     self.emit(StreamEvent::Disconnected { kind, reason });
                     self.drain_for(backoff).await;
                     backoff = (backoff * 2).min(self.cfg.retry_max);
@@ -256,7 +347,9 @@ impl Streamer {
                 Connected::Unavailable(reason) => return self.batch(reason).await,
                 Connected::Unauthorized => {
                     self.emit(StreamEvent::Unauthorized);
-                    return self.batch("the runtime refused the device token".into()).await;
+                    return self
+                        .batch("the runtime refused the device token".into())
+                        .await;
                 }
             }
         }
@@ -264,7 +357,10 @@ impl Streamer {
 
     /// The rest of the session goes through `/v1/audio`.
     async fn batch(mut self, reason: String) {
-        log::warn!("{} stream unavailable, using batch upload: {reason}", self.cfg.kind.label());
+        log::warn!(
+            "{} stream unavailable, using batch upload: {reason}",
+            self.cfg.kind.label()
+        );
         self.live.store(false, Ordering::SeqCst);
         self.emit(StreamEvent::Batch {
             kind: self.cfg.kind,
@@ -277,7 +373,10 @@ impl Streamer {
     }
 
     fn release_if_held_too_long(&mut self) {
-        if self.held_since.is_some_and(|t| t.elapsed() >= self.cfg.hold_for) {
+        if self
+            .held_since
+            .is_some_and(|t| t.elapsed() >= self.cfg.hold_for)
+        {
             self.settle(None, true, true);
         }
     }
@@ -294,14 +393,21 @@ impl Streamer {
         let auth = format!("Bearer {}", self.cfg.token);
         match auth.parse() {
             Ok(v) => headers.insert(tungstenite::http::header::AUTHORIZATION, v),
-            Err(_) => return Connected::Unavailable("the device token is not a valid header".into()),
+            Err(_) => {
+                return Connected::Unavailable("the device token is not a valid header".into());
+            }
         };
         if let Ok(v) = crate::USER_AGENT.parse() {
             headers.insert(tungstenite::http::header::USER_AGENT, v);
         }
-        match tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(req)).await {
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(req),
+        )
+        .await
+        {
             Err(_) => Connected::Retry("connect timed out".into()),
-            Ok(Ok((ws, _))) => Connected::Socket(ws),
+            Ok(Ok((ws, _))) => Connected::Socket(Box::new(ws)),
             Ok(Err(tungstenite::Error::Http(resp))) => {
                 let status = resp.status().as_u16();
                 match status {
@@ -376,7 +482,9 @@ impl Streamer {
         let mut pieces: Vec<_> = match session.pieces() {
             Ok(ps) => ps
                 .into_iter()
-                .filter(|p| p.meta.stream == self.cfg.kind.label() && p.meta.state == PieceState::Streaming)
+                .filter(|p| {
+                    p.meta.stream == self.cfg.kind.label() && p.meta.state == PieceState::Streaming
+                })
                 .collect(),
             Err(e) => return log::error!("pieces not readable: {e}"),
         };
@@ -410,7 +518,10 @@ impl Streamer {
 
     fn start_message(&self, start_ms: i64) -> String {
         let s = &self.cfg.session;
-        let capture_start = oz_sdk::CaptureStart::instant(rfc3339(s.started_at_ms + start_ms), s.time_zone.as_deref());
+        let capture_start = oz_sdk::CaptureStart::instant(
+            rfc3339(s.started_at_ms + start_ms),
+            s.time_zone.as_deref(),
+        );
         serde_json::json!({
             "type": "start",
             "capture_start": capture_start,
@@ -424,7 +535,9 @@ impl Streamer {
     /// One live socket. Returns how it ended, with its pieces settled.
     async fn session(
         &mut self,
-        ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        ws: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
     ) -> Ended {
         let kind = self.cfg.kind;
         let (mut tx, mut rx) = ws.split();
@@ -440,7 +553,8 @@ impl Streamer {
         let mut dropped: Option<String> = None;
         let mut ending: Option<Instant> = None;
         let mut last_rx = Instant::now();
-        let mut ping = tokio::time::interval_at(Instant::now() + self.cfg.ping_every, self.cfg.ping_every);
+        let mut ping =
+            tokio::time::interval_at(Instant::now() + self.cfg.ping_every, self.cfg.ping_every);
 
         macro_rules! send {
             ($m:expr) => {

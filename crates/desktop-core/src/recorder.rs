@@ -234,7 +234,11 @@ impl Recorder {
         let mut started_sources = Vec::new();
         for (kind, source) in sources {
             let (tx, rx) = mpsc::channel();
-            let tap = opts.taps.iter().find(|(k, _)| *k == kind).map(|(_, t)| t.clone());
+            let tap = opts
+                .taps
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(_, t)| t.clone());
             let worker = Worker::new(kind, session.clone(), shared.clone(), opts.clone(), tap);
             let handle = std::thread::Builder::new()
                 .name(format!("oz-rec-{}", kind.label()))
@@ -452,7 +456,13 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(kind: StreamKind, session: SessionDir, shared: Arc<Shared>, mut opts: Options, tap: Option<Tap>) -> Worker {
+    fn new(
+        kind: StreamKind,
+        session: SessionDir,
+        shared: Arc<Shared>,
+        mut opts: Options,
+        tap: Option<Tap>,
+    ) -> Worker {
         // Only the worker holds its tap, so the socket sees the channel close
         // when the worker ends.
         opts.taps.clear();
@@ -540,7 +550,18 @@ impl Worker {
                 .session
                 .open_piece(self.kind.label(), start, self.encoder.pre_skip())
             {
-                Ok(w) => self.current = Some(w),
+                Ok(w) => {
+                    self.streamed = self
+                        .tap
+                        .as_ref()
+                        .is_some_and(|t| t.live.load(Ordering::SeqCst));
+                    self.send_tap(TapEvent::Opened {
+                        start_ms: start,
+                        pre_skip: self.encoder.pre_skip(),
+                        streamed: self.streamed,
+                    });
+                    self.current = Some(w);
+                }
                 Err(e) => {
                     self.shared.problem(format!(
                         "Could not write {} audio to disk: {e}",
@@ -549,6 +570,9 @@ impl Worker {
                     return;
                 }
             }
+        }
+        if self.streamed {
+            self.send_tap(TapEvent::Packet(packet.clone()));
         }
         let Some(w) = self.current.as_mut() else {
             return;

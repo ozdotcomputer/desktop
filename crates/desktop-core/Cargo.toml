@@ -41,3 +41,4 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
 wiremock.workspace = true
 env_logger.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
