@@ -6,6 +6,7 @@ mod text_input;
 mod theme;
 mod tray;
 mod ui;
+mod uploads;
 
 use std::sync::Arc;
 
@@ -94,6 +95,7 @@ fn main() {
             },
             can_record: startup.paired.is_some(),
             elapsed: None,
+            waiting: 0,
         };
         let tray = tray::spawn(&services.rt, initial, events_tx);
         // With a tray, closing the window keeps the app running in it.

@@ -267,6 +267,7 @@ impl MainView {
             Link::Online => "Connected".to_owned(),
             Link::Offline(_) => "Offline".to_owned(),
         };
+        let status = format!("{status} · {}", crate::uploads::queue_line(app.waiting));
         let page = app.page;
         let rows = app.sessions.clone();
         let list = if rows.is_empty() {
@@ -361,6 +362,11 @@ impl MainView {
             _ => None,
         };
         let error = app.record_error.clone();
+        let upload_problem = app
+            .upload_problem
+            .clone()
+            .filter(|_| app.waiting > 0)
+            .map(|p| format!("{} chunks wait to upload: {p}", app.waiting));
         let Some(rec) = app.recording.as_ref() else {
             return step()
                 .child(heading("Record a call"))
@@ -371,6 +377,7 @@ impl MainView {
                 ))
                 .children(error.map(|e| record_error(e, cx)))
                 .children(error_line(offline.as_ref()))
+                .children(upload_problem.map(|p| para(&p)))
                 .child(
                     div()
                         .flex()

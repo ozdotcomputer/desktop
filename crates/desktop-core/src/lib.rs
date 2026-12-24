@@ -14,7 +14,7 @@
 //!
 //! Recording: [`recorder::Recorder`] captures the `mic` and `system` streams
 //! ([`capture`]) as 16 kHz mono Ogg Opus ([`audio`]) into the on-disk
-//! [`spool`].
+//! [`spool`]. [`upload`] sends the spool's queue to `POST /v1/audio`.
 
 pub mod audio;
 pub mod capture;
@@ -30,6 +30,7 @@ pub mod recorder;
 pub mod secrets;
 pub mod spool;
 pub mod time;
+pub mod upload;
 
 /// This app's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

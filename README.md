@@ -12,7 +12,7 @@ a device token, then uses the `/v1` device wire through
 
 This version signs in, pairs the computer, sends heartbeats, sits in the tray
 and records: the microphone and the computer's own audio, as two streams, to
-disk. Sending the audio to Oz and meeting notes come in later versions.
+disk, and sends them to Oz. Meeting notes come in a later version.
 
 ## What we collect
 
@@ -20,8 +20,9 @@ disk. Sending the audio to Oz and meeting notes come in later versions.
   that session, and device heartbeats, all to the runtime you paired with.
   Heartbeats from this version carry no fields. To pair, it also sends sign-in
   requests, this computer's name and its host name to the Oz server you enter.
-  Requests the app makes itself carry the `User-Agent` `desktop/<version>`;
-  requests through sdk-rust (heartbeats) carry `sdk-rust/<version>`. No
+  Requests the app makes itself (sign-in, pairing, audio uploads) carry the
+  `User-Agent` `desktop/<version>`; requests through sdk-rust (heartbeats)
+  carry `sdk-rust/<version>`. No
   device, OS or host details go in that header.
 - What it never sends: no telemetry, no analytics, nothing to third parties,
   nothing to Oz except the sign-in and pairing above and the runtime you
@@ -106,7 +107,8 @@ OZ_DESKTOP_SERVER_URL=http://127.0.0.1:<port> \
   OZ_DESKTOP_CONFIG_DIR=/tmp/oz-desktop-dev cargo run -p desktop
 ```
 
-The mock approves sign-in at once. `OZ_DESKTOP_CONFIG_DIR` keeps a dev run
+The mock approves sign-in at once and accepts audio uploads; set
+`MOCK_AUDIO_DIR` to keep what it receives. `OZ_DESKTOP_CONFIG_DIR` keeps a dev run
 away from your real settings file, and `OZ_DESKTOP_DATA_DIR` away from your
 real recordings. The device token still goes to the system
 keychain; "Unpair this computer" in Settings removes it.
@@ -134,6 +136,22 @@ OZ_DESKTOP_DATA_DIR=/tmp/oz-desktop-dev cargo run -p desktop-core --example reco
   sleep it ends.
 - Quit or crash while recording: on the next start the open session ends,
   with what reached the disk (all but the last half second at most).
+
+## Upload
+
+- Each stream is cut into chunks of about 60 seconds, and always on stop.
+  Each chunk goes to `POST /v1/audio` with its `stream` label,
+  `capture_start`, length and the recording's `session` (id and start),
+  oldest first. A runtime from before `session` existed refuses the field;
+  the app then sends chunks without it.
+- The queue is the chunk files on disk, so it survives restarts and offline
+  time. A chunk is marked sent only after the runtime acks it. Sent chunks
+  stay 48 hours, then are removed; unsent chunks are never removed.
+- Retries are safe: the runtime dedupes on the chunk's content hash
+  (`content_sha256`), and a waiting chunk's bytes never change.
+- 401 means the computer was removed in Oz: recording stops, the queue stays,
+  and the app asks you to sign in again.
+- The tray shows the queue ("3 chunks waiting").
 
 ### Linux build packages
 
